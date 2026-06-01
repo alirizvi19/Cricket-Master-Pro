@@ -2,9 +2,9 @@
 import { db, handleFirestoreError, OperationType } from '@/src/lib/firebase';
 import { useAuth } from '@/src/lib/hooks';
 import { doc, getDoc, updateDoc, collection, addDoc, onSnapshot, query, orderBy, limit, deleteDoc, where, getDocs, increment, runTransaction, setDoc } from 'firebase/firestore';
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, RotateCcw, Settings, User, AlertTriangle, Check, X, ChevronDown, Users, Share2, Activity, Trophy, MessageCircle } from 'lucide-react';
+import { ArrowLeft, RotateCcw, Settings, User, AlertTriangle, Check, X, ChevronDown, Users, Share2, Activity, Trophy, MessageCircle, RefreshCcw } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Combobox } from '@headlessui/react';
 import Loading from '../components/Loading';
@@ -26,7 +26,10 @@ export default function Scoring() {
     wicketType?: string | null,
     fielderId?: string | null,
     fielderName?: string | null,
-    outBatsmanId?: string | null
+    outBatsmanId?: string | null,
+    scorerNotes?: string | null,
+    nextStrikerType?: 'incoming' | 'remaining' | null,
+    physicalRunsOverride?: number
   } | null>(null);
   const [availableTeams, setAvailableTeams] = useState<any[]>([]);
   const [showTeamSelector, setShowTeamSelector] = useState<{ type: 'batting' | 'opponent' } | null>(null);
@@ -34,7 +37,10 @@ export default function Scoring() {
   const [showBatsmanSelection, setShowBatsmanSelection] = useState<any | null>(null);
   const [showBowlerSelection, setShowBowlerSelection] = useState(false);
   const [showSpecialRuns, setShowSpecialRuns] = useState(false);
-  const [showExtrasSelection, setShowExtrasSelection] = useState<{ type: 'bye' | 'lb', label: string } | null>(null);
+  const [showExtrasSelection, setShowExtrasSelection] = useState<{ type: 'bye' | 'lb' | 'nb', label: string } | null>(null);
+  const [showNetSelection, setShowNetSelection] = useState(false);
+  const [selectedNetRuns, setSelectedNetRuns] = useState<number | null>(null);
+  const [selectedPlayerRuns, setSelectedPlayerRuns] = useState<number | null>(null);
   const [battingSquad, setBattingSquad] = useState<any[]>([]);
   const [bowlingSquad, setBowlingSquad] = useState<any[]>([]);
   const [showCompleteConfirm, setShowCompleteConfirm] = useState(false);
@@ -44,6 +50,42 @@ export default function Scoring() {
   const [dropdownOpen, setDropdownOpen] = useState<'batting' | 'opponent' | null>(null);
   const [dropdownSearch, setDropdownSearch] = useState('');
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const [selectedPotmId, setSelectedPotmId] = useState<string | null>(null);
+
+  const potmCandidates = useMemo(() => {
+    if (!match || balls.length === 0) return [];
+    
+    const stats: Record<string, { id: string, name: string, points: number, runs: number, wickets: number }> = {};
+    
+    [...battingSquad, ...bowlingSquad].forEach(p => {
+      stats[p.id] = { id: p.id, name: p.name, points: 0, runs: 0, wickets: 0 };
+    });
+
+    balls.forEach(ball => {
+      if (ball.strikerId) {
+        if (!stats[ball.strikerId]) stats[ball.strikerId] = { id: ball.strikerId, name: ball.strikerName || 'Unknown', points: 0, runs: 0, wickets: 0 };
+        stats[ball.strikerId].runs += (ball.runs || 0);
+        stats[ball.strikerId].points += Number(ball.runs || 0) * 1; 
+      }
+      if (ball.bowlerId) {
+        if (!stats[ball.bowlerId]) stats[ball.bowlerId] = { id: ball.bowlerId, name: ball.bowlerName || 'Unknown', points: 0, runs: 0, wickets: 0 };
+        if (ball.isWicket && ball.wicketType !== 'run out') {
+           stats[ball.bowlerId].wickets += 1;
+           stats[ball.bowlerId].points += 15; 
+        }
+      }
+    });
+
+    return Object.values(stats)
+      .filter(c => c.points > 0 || c.runs > 0 || c.wickets > 0)
+      .sort((a, b) => b.points - a.points);
+  }, [balls, match, battingSquad, bowlingSquad]);
+
+  useEffect(() => {
+    if (showCompleteConfirm && potmCandidates.length > 0 && !selectedPotmId) {
+      setSelectedPotmId(potmCandidates[0].id);
+    }
+  }, [showCompleteConfirm, potmCandidates, selectedPotmId]);
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -321,7 +363,9 @@ export default function Scoring() {
 
       await updateDoc(doc(db, 'matches', id), {
         status: 'completed',
-        winnerId
+        winnerId,
+        potmId: selectedPotmId,
+        potmName: selectedPotmId ? potmCandidates.find(c => c.id === selectedPotmId)?.name : null
       });
 
       // Trigger AI Summary Generation
@@ -417,7 +461,10 @@ export default function Scoring() {
     wicketType: string | null = null,
     fielderId: string | null = null,
     fielderName: string | null = null,
-    outBatsmanId: string | null = null
+    outBatsmanId: string | null = null,
+    scorerNotes: string | null = null,
+    nextStrikerType: 'incoming' | 'remaining' | null = null,
+    physicalRunsOverride: number | null = null
   ) => {
     if (!match) return;
 
@@ -504,11 +551,21 @@ export default function Scoring() {
 
     // Determine if strikers should swap
     // Use the original 'runs' argument to determine if they crossed
-    let shouldSwap = runs % 2 !== 0;
+    let swapBasisRuns = physicalRunsOverride !== null ? physicalRunsOverride : runs;
+    let shouldSwap = swapBasisRuns % 2 !== 0;
     
     // Over end swap
     if (overEnded && !isInningsEnded) {
       shouldSwap = !shouldSwap;
+    }
+
+    if (isWicket && nextStrikerType) {
+      const strikerOut = outBatsmanId === match.strikerId || !outBatsmanId;
+      if (nextStrikerType === 'incoming') {
+        shouldSwap = strikerOut ? false : true;
+      } else if (nextStrikerType === 'remaining') {
+        shouldSwap = strikerOut ? true : false;
+      }
     }
 
     try {
@@ -522,17 +579,43 @@ export default function Scoring() {
       };
 
       if (isWicket) {
-        if (wicketType === 'run out' && outBatsmanId === match.nonStrikerId) {
-          // Non-striker is run out. Striker stays, so we increment striker's count for this ball.
-          updateData.strikerRuns = increment(batterRuns);
-          updateData.strikerBalls = increment(ballIncrement > 0 ? 1 : 0);
-          if (!isAllOut && !isTargetReached) {
-            setShowBatsmanSelection({ type: 'non-striker' });
+        const strikerOut = outBatsmanId === match.strikerId || !outBatsmanId;
+        
+        const remainingBatsmanId = strikerOut ? match.nonStrikerId : match.strikerId;
+        const remainingBatsmanName = strikerOut ? match.nonStrikerName : match.strikerName;
+        const remainingBatsmanRole = strikerOut ? match.nonStrikerRole : match.strikerRole;
+        const remainingBatsmanPhotoUrl = strikerOut ? match.nonStrikerPhotoUrl : match.strikerPhotoUrl;
+        
+        const remainingRuns = strikerOut ? (match.nonStrikerRuns || 0) : ((match.strikerRuns || 0) + batterRuns);
+        const remainingBalls = strikerOut ? (match.nonStrikerBalls || 0) : ((match.strikerBalls || 0) + (ballIncrement > 0 ? 1 : 0));
+
+        if (shouldSwap && !isInningsEnded && !isAllOut && !isTargetReached) {
+          if (strikerOut) {
+             updateData.strikerId = remainingBatsmanId;
+             updateData.strikerName = remainingBatsmanName;
+             updateData.strikerRole = remainingBatsmanRole;
+             updateData.strikerPhotoUrl = remainingBatsmanPhotoUrl;
+             updateData.strikerRuns = remainingRuns;
+             updateData.strikerBalls = remainingBalls;
+             
+             setShowBatsmanSelection({ type: 'non-striker' });
+          } else {
+             updateData.nonStrikerId = remainingBatsmanId;
+             updateData.nonStrikerName = remainingBatsmanName;
+             updateData.nonStrikerRole = remainingBatsmanRole;
+             updateData.nonStrikerPhotoUrl = remainingBatsmanPhotoUrl;
+             updateData.nonStrikerRuns = remainingRuns;
+             updateData.nonStrikerBalls = remainingBalls;
+
+             setShowBatsmanSelection({ type: 'striker' });
           }
         } else {
-          // Striker is run out or other type of wicket.
-          if (!isAllOut && !isTargetReached) {
-            setShowBatsmanSelection({ type: 'striker' });
+          if (strikerOut) {
+            if (!isAllOut && !isTargetReached) setShowBatsmanSelection({ type: 'striker' });
+          } else {
+            updateData.strikerRuns = remainingRuns;
+            updateData.strikerBalls = remainingBalls;
+            if (!isAllOut && !isTargetReached) setShowBatsmanSelection({ type: 'non-striker' });
           }
         }
       }
@@ -583,13 +666,17 @@ export default function Scoring() {
         nonStrikerName: match.nonStrikerName || null,
         bowlerName: match.bowlerName || null,
         bowlerRole: match.bowlerRole || null,
+        strikerRole: match.strikerRole || null,
+        nonStrikerRole: match.nonStrikerRole || null,
         strikerId: match.strikerId || null,
         nonStrikerId: match.nonStrikerId || null,
         bowlerId: match.bowlerId || null,
         strikerPhotoUrl: match.strikerPhotoUrl || null,
+        nonStrikerPhotoUrl: match.nonStrikerPhotoUrl || null,
         bowlerPhotoUrl: match.bowlerPhotoUrl || null,
         swappedPlayers: shouldSwap,
         outBatsmanId: outBatsmanId || (isWicket ? match.strikerId : null),
+        scorerNotes: scorerNotes || null,
         // Store pre-ball stats for perfect undo
         prevStrikerRuns: match.strikerRuns || 0,
         prevStrikerBalls: match.strikerBalls || 0,
@@ -714,11 +801,14 @@ export default function Scoring() {
         // Restore player state from the moment this ball was recorded
         strikerId: lastBall.strikerId || null,
         strikerName: lastBall.strikerName || null,
+        strikerRole: lastBall.strikerRole || null,
         strikerPhotoUrl: lastBall.strikerPhotoUrl || null,
         strikerRuns: lastBall.prevStrikerRuns || 0,
         strikerBalls: lastBall.prevStrikerBalls || 0,
         nonStrikerId: lastBall.nonStrikerId || null,
         nonStrikerName: lastBall.nonStrikerName || null,
+        nonStrikerRole: lastBall.nonStrikerRole || null,
+        nonStrikerPhotoUrl: lastBall.nonStrikerPhotoUrl || null,
         nonStrikerRuns: lastBall.prevNonStrikerRuns || 0,
         nonStrikerBalls: lastBall.prevNonStrikerBalls || 0,
         bowlerId: lastBall.bowlerId || null,
@@ -734,11 +824,11 @@ export default function Scoring() {
     }
   };
 
-  const handleRecordBall = (runs: number, extraType: string | null = null, isWicket: boolean = false) => {
+  const handleRecordBall = (runs: number, extraType: string | null = null, isWicket: boolean = false, overrideNotes?: string, physicalRunsOverride?: number) => {
     if (isWicket) {
-      setPendingBall({ runs, extraType, isWicket });
+      setPendingBall({ runs, extraType, isWicket, scorerNotes: overrideNotes, physicalRunsOverride });
     } else {
-      recordBall(runs, extraType, isWicket);
+      recordBall(runs, extraType, isWicket, null, null, null, null, null, overrideNotes || null, null, physicalRunsOverride || null);
     }
   };
 
@@ -753,20 +843,30 @@ export default function Scoring() {
         isOverEnded = Math.round((match.score[battingTeamKey].overs % 1) * 10) === 6;
       }
 
+      const playerBalls = balls.filter(b => b.innings === match.currentInnings && b.strikerId === player.id);
+      let existingRuns = 0;
+      let existingBalls = 0;
+      playerBalls.forEach(b => {
+        existingRuns += b.runs;
+        if (b.extraType !== 'wide' && b.extraType !== 'nb') {
+          existingBalls += 1;
+        }
+      });
+
       if (showBatsmanSelection.type === 'striker') {
         updateData.strikerId = player.id;
         updateData.strikerName = player.name;
         updateData.strikerRole = player.role || 'batsman';
         updateData.strikerPhotoUrl = player.photoUrl || null;
-        updateData.strikerRuns = 0;
-        updateData.strikerBalls = 0;
+        updateData.strikerRuns = existingRuns;
+        updateData.strikerBalls = existingBalls;
       } else {
         updateData.nonStrikerId = player.id;
         updateData.nonStrikerName = player.name;
         updateData.nonStrikerRole = player.role || 'batsman';
         updateData.nonStrikerPhotoUrl = player.photoUrl || null;
-        updateData.nonStrikerRuns = 0;
-        updateData.nonStrikerBalls = 0;
+        updateData.nonStrikerRuns = existingRuns;
+        updateData.nonStrikerBalls = existingBalls;
       }
 
       await updateDoc(doc(db, 'matches', id), updateData);
@@ -856,8 +956,46 @@ export default function Scoring() {
   const isInningsCompleted = match.status === 'innings_completed';
   const isMatchCompleted = match.status === 'completed';
 
+  // Match dismissals summary
+  const matchDismissalsSummary = balls.filter(b => b.isWicket && b.wicketType).reduce((acc: Record<string, number>, curr) => {
+    acc[curr.wicketType as string] = (acc[curr.wicketType as string] || 0) + 1;
+    return acc;
+  }, {});
+
   // Current over balls (last 6 legitimate deliveries)
   const currentOverBalls = balls.filter(b => b.innings === match.currentInnings).slice(0, 6).reverse();
+
+  let defaultNextStriker: 'incoming' | 'remaining' = 'incoming';
+  if (pendingBall?.isWicket && match) {
+    const isTeamABatting = match.currentBattingTeamId === match.teamAId;
+    const battingTeamKey = isTeamABatting ? 'teamA' : 'teamB';
+    const currentScore = match.score?.[battingTeamKey];
+    
+    let overEnded = false;
+    if (currentScore) {
+       const ballIncrement = (pendingBall.extraType === 'wide' || pendingBall.extraType === 'nb') ? 0 : 0.1;
+       if (ballIncrement > 0) {
+         const newOvers = parseFloat((currentScore.overs + ballIncrement).toFixed(1));
+         if (Math.round((newOvers * 10) % 10) === 6) {
+           overEnded = true;
+         }
+       }
+    }
+    
+    let shouldSwap = pendingBall.runs % 2 !== 0;
+    if (overEnded) {
+      shouldSwap = !shouldSwap;
+    }
+    
+    const outBatsmanId = pendingBall.outBatsmanId || match.strikerId;
+    const strikerOut = outBatsmanId === match.strikerId;
+    
+    if (strikerOut) {
+      defaultNextStriker = shouldSwap ? 'remaining' : 'incoming';
+    } else {
+      defaultNextStriker = shouldSwap ? 'incoming' : 'remaining';
+    }
+  }
 
   const getShareableUrl = (path: string) => {
     const { protocol, host } = window.location;
@@ -1214,7 +1352,7 @@ export default function Scoring() {
         {/* Players Mini Stats */}
         <div className="grid grid-cols-2 divide-x divide-white/5 bg-[#242424] border-y border-white/5">
           <div 
-            className={`p-3 pl-4 flex flex-col gap-0.5 bg-white/5 transition-colors ${isAuthorized ? 'cursor-pointer hover:bg-white/10' : ''}`}
+            className={`p-3 pl-4 flex flex-col gap-0.5 bg-white/5 transition-colors ${isAuthorized ? 'cursor-pointer hover:bg-white/10 group' : ''}`}
             onClick={isAuthorized ? () => setShowBatsmanSelection({ type: 'striker' }) : undefined}
           >
             <div className="flex items-center gap-1.5">
@@ -1225,19 +1363,22 @@ export default function Scoring() {
                   <div className="w-1.5 h-1.5 bg-brand rotate-45 rounded-[1px]" />
                 )}
               </div>
-              <div className="flex flex-col">
-                <span className="text-[11px] font-black uppercase italic text-brand leading-none">{match.strikerName || 'Select Striker'}</span>
+              <div className="flex flex-col flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-black uppercase italic text-brand leading-none">{match.strikerName || 'Select Striker'}</span>
+                  {isAuthorized && <RefreshCcw size={10} className="text-brand opacity-40 group-hover:opacity-100 transition-opacity" title="Change/Retire Player" />}
+                </div>
                 {match.strikerRole && (
                   <span className="text-[7px] font-bold uppercase tracking-widest text-brand/50 mt-0.5">{match.strikerRole}</span>
                 )}
               </div>
             </div>
-            <div className="text-sm font-black italic ml-5">
+            <div className="text-sm font-black italic ml-[30px]">
               {match.strikerRuns || 0} <span className="text-[10px] text-white/30">({match.strikerBalls || 0})</span>
             </div>
           </div>
           <div 
-            className={`p-3 pl-4 flex flex-col gap-0.5 transition-colors ${isAuthorized ? 'cursor-pointer hover:bg-white/5' : ''}`}
+            className={`p-3 pl-4 flex flex-col gap-0.5 transition-colors ${isAuthorized ? 'cursor-pointer hover:bg-white/5 group' : ''}`}
             onClick={isAuthorized ? () => setShowBatsmanSelection({ type: 'non-striker' }) : undefined}
           >
             <div className="flex items-center gap-1.5">
@@ -1248,14 +1389,17 @@ export default function Scoring() {
                   <div className="w-1.5 h-1.5 bg-white/20 rotate-45 rounded-[1px]" />
                 )}
               </div>
-              <div className="flex flex-col">
-                <span className="text-[11px] font-black uppercase italic text-white/50 leading-none">{match.nonStrikerName || 'Select Non-Striker'}</span>
+              <div className="flex flex-col flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-black uppercase italic text-white/50 leading-none">{match.nonStrikerName || 'Select Non-Striker'}</span>
+                  {isAuthorized && <RefreshCcw size={10} className="text-white/20 opacity-40 group-hover:opacity-100 transition-opacity" title="Change/Retire Player" />}
+                </div>
                 {match.nonStrikerRole && (
                   <span className="text-[7px] font-bold uppercase tracking-widest text-white/20 mt-0.5">{match.nonStrikerRole}</span>
                 )}
               </div>
             </div>
-            <div className="text-sm font-black italic ml-5 text-white/50">
+            <div className="text-sm font-black italic ml-[30px] text-white/50">
               {match.nonStrikerRuns || 0} <span className="text-[10px] text-white/20">({match.nonStrikerBalls || 0})</span>
             </div>
           </div>
@@ -1265,7 +1409,7 @@ export default function Scoring() {
         <div className="bg-[#1A1A1A] p-4 flex flex-col gap-4">
           <div className="flex items-center justify-between">
             <div 
-              className={`flex items-center gap-2 p-1.5 -ml-1.5 rounded-xl transition-colors ${isAuthorized ? 'cursor-pointer hover:bg-white/5' : ''}`}
+              className={`flex items-center gap-2 p-1.5 -ml-1.5 rounded-xl transition-colors ${isAuthorized ? 'cursor-pointer hover:bg-white/5 group' : ''}`}
               onClick={isAuthorized ? () => setShowBowlerSelection(true) : undefined}
             >
               <div className="w-7 h-7 rounded-lg bg-white/5 border border-white/10 overflow-hidden flex items-center justify-center shrink-0">
@@ -1276,7 +1420,10 @@ export default function Scoring() {
                 )}
               </div>
               <div className="flex flex-col">
-                <span className="text-[11px] font-black uppercase italic leading-none">{match.bowlerName || 'Select Bowler'}</span>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-black uppercase italic leading-none">{match.bowlerName || 'Select Bowler'}</span>
+                  {isAuthorized && <RefreshCcw size={10} className="text-white/40 opacity-40 group-hover:opacity-100 transition-opacity" title="Change/Retire Bowler" />}
+                </div>
                 {match.bowlerRole && (
                   <span className="text-[7px] font-bold uppercase tracking-widest text-white/40 mt-0.5">{match.bowlerRole}</span>
                 )}
@@ -1371,6 +1518,14 @@ export default function Scoring() {
                       {ball.commentary}
                     </div>
                   )}
+                  {i === 0 && ball.id === balls[0]?.id && ball.isWicket && (
+                    <button
+                      onClick={handleUndo}
+                      className="mt-2 py-1.5 px-3 rounded-lg bg-red-500/10 text-red-500 border border-red-500/20 font-black uppercase italic tracking-widest text-[8px] hover:bg-red-500 hover:text-white transition-all flex items-center gap-1.5"
+                    >
+                      <RotateCcw size={10} /> Revert Wicket
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -1427,16 +1582,27 @@ export default function Scoring() {
             <GridBtn value="4" label="FOUR" onClick={() => handleRecordBall(4)} />
             <GridBtn value="6" label="SIX" onClick={() => handleRecordBall(6)} />
             <GridBtn value="WD" label="WIDE" onClick={() => handleRecordBall(0, 'wide')} small />
-            <GridBtn value="NB" label="NO BALL" onClick={() => handleRecordBall(0, 'nb')} small />
+            <GridBtn value="NB" label="NO BALL" onClick={() => setShowExtrasSelection({ type: 'nb', label: 'NO BALL' })} small />
             
             <GridBtn value="B" label="BYE" onClick={() => setShowExtrasSelection({ type: 'bye', label: 'BYES' })} small />
             <GridBtn value="LB" label="LEG BYE" onClick={() => setShowExtrasSelection({ type: 'lb', label: 'LEG BYES' })} small />
             <GridBtn value="5/7" label="CUSTOM" onClick={() => setShowSpecialRuns(true)} small />
             <GridBtn value="OUT" label="WICKET" onClick={() => handleRecordBall(0, null, true)} small isDanger />
 
-            <div className="col-span-4 bg-[#1A1A1A]">
+            <div className="col-span-2 bg-[#1A1A1A]">
               <SideBtn 
-                label="UNDO LAST EVENT" 
+                label="NET RUNS" 
+                color="text-brand" 
+                onClick={() => {
+                  setSelectedNetRuns(null);
+                  setSelectedPlayerRuns(null);
+                  setShowNetSelection(true);
+                }} 
+              />
+            </div>
+            <div className="col-span-2 bg-[#1A1A1A] border-l border-white/5">
+              <SideBtn 
+                label="UNDO EVENT" 
                 color={balls.length > 0 ? "text-red-500" : "text-white/20"} 
                 onClick={handleUndo} 
               />
@@ -1449,14 +1615,20 @@ export default function Scoring() {
       <AnimatePresence>
         {showBatsmanSelection && (
           <div className="fixed inset-0 z-[80] flex items-center justify-center p-4">
-            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="absolute inset-0 bg-black/95 backdrop-blur-xl" />
+            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="absolute inset-0 bg-black/95 backdrop-blur-xl" onClick={() => setShowBatsmanSelection(null)} />
             <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 20 }} className="relative bg-[#242424] border border-white/10 rounded-[3rem] p-8 w-full max-w-sm shadow-2xl space-y-6">
+              <button 
+                onClick={() => setShowBatsmanSelection(null)}
+                className="absolute top-6 right-6 p-2 text-white/40 hover:text-white hover:bg-white/5 rounded-full transition-colors z-10"
+              >
+                <X size={20} />
+              </button>
               <div className="text-center space-y-2">
                 <div className="w-16 h-16 bg-brand/10 text-brand rounded-[1.5rem] flex items-center justify-center mx-auto mb-2">
                   <User size={32} />
                 </div>
-                <h3 className="text-xl sm:text-2xl font-black uppercase italic text-white tracking-tight">New Batsman</h3>
-                <p className="text-[10px] font-bold uppercase tracking-widest text-text-dim">Who is coming to bat next?</p>
+                <h3 className="text-xl sm:text-2xl font-black uppercase italic text-white tracking-tight">Select Batsman</h3>
+                <p className="text-[10px] font-bold uppercase tracking-widest text-text-dim">Choose the batsman for this end</p>
               </div>
               <div className="space-y-2 max-h-[350px] overflow-y-auto pr-2 custom-scrollbar">
                 {battingSquad
@@ -1477,6 +1649,18 @@ export default function Scoring() {
                     </button>
                   ))}
               </div>
+              
+              {balls.length > 0 && balls[0].isWicket && balls[0].innings === match.currentInnings && (
+                <button
+                  onClick={() => {
+                    handleUndo();
+                    setShowBatsmanSelection(null);
+                  }}
+                  className="w-full mt-4 py-4 rounded-2xl bg-red-500/10 text-red-500 border border-red-500/20 font-black uppercase italic tracking-widest text-[10px] hover:bg-red-500 hover:text-white transition-all flex items-center justify-center gap-2"
+                >
+                  <RotateCcw size={14} /> Revert Wicket
+                </button>
+              )}
             </motion.div>
           </div>
         )}
@@ -1486,14 +1670,20 @@ export default function Scoring() {
       <AnimatePresence>
         {showBowlerSelection && (
           <div className="fixed inset-0 z-[80] flex items-center justify-center p-4">
-            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="absolute inset-0 bg-black/95 backdrop-blur-xl" />
+            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="absolute inset-0 bg-black/95 backdrop-blur-xl" onClick={() => setShowBowlerSelection(false)} />
             <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 20 }} className="relative bg-[#242424] border border-white/10 rounded-[3rem] p-8 w-full max-w-sm shadow-2xl space-y-6">
+              <button 
+                onClick={() => setShowBowlerSelection(false)}
+                className="absolute top-6 right-6 p-2 text-white/40 hover:text-white hover:bg-white/5 rounded-full transition-colors z-10"
+              >
+                <X size={20} />
+              </button>
               <div className="text-center space-y-2">
                 <div className="w-16 h-16 bg-blue-500/10 text-blue-500 rounded-[1.5rem] flex items-center justify-center mx-auto mb-2">
                   <Activity size={32} />
                 </div>
                 <h3 className="text-xl sm:text-2xl font-black uppercase italic text-white tracking-tight">Select Bowler</h3>
-                <p className="text-[10px] font-bold uppercase tracking-widest text-text-dim">Who will bowl the next over?</p>
+                <p className="text-[10px] font-bold uppercase tracking-widest text-text-dim">Choose the bowler</p>
               </div>
               <div className="space-y-2 max-h-[350px] overflow-y-auto pr-2 custom-scrollbar">
                 {bowlingSquad
@@ -1594,9 +1784,11 @@ export default function Scoring() {
               onClick={() => setPendingBall(null)}
             />
             <motion.div 
-              initial={{ opacity: 0, scale: 0.9, y: 20 }}
+              id="out-modal"
+              initial={{ opacity: 0, scale: 0.5, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.9, y: 20 }}
+              exit={{ opacity: 0, scale: 0.8, y: 20 }}
+              transition={{ type: "spring", damping: 20, stiffness: 400 }}
               className="relative bg-[#242424] border border-white/10 rounded-[2.5rem] p-8 w-full max-w-sm shadow-2xl space-y-6"
             >
               <div className={`w-16 h-16 rounded-full flex items-center justify-center mx-auto ${pendingBall.isWicket ? 'bg-red-500/10 text-red-500' : 'bg-brand/10 text-brand'}`}>
@@ -1614,6 +1806,18 @@ export default function Scoring() {
 
               {pendingBall.isWicket && (
                 <div className="space-y-4">
+                  {Object.keys(matchDismissalsSummary).length > 0 && (
+                    <div className="p-3 bg-white/5 rounded-xl border border-white/10 space-y-2">
+                      <p className="text-[9px] font-black uppercase tracking-widest text-text-dim text-center">Match Dismissals Summary</p>
+                      <div className="flex flex-wrap gap-2 justify-center">
+                        {Object.entries(matchDismissalsSummary).map(([type, count]) => (
+                          <span key={type} className="px-2 py-1 bg-red-500/10 text-red-500 border border-red-500/20 rounded-md text-[10px] font-black uppercase tracking-widest">
+                            {type}: {count}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   <div className="space-y-2">
                     <label className="text-[9px] font-black uppercase tracking-widest text-text-dim block">Wicket Type</label>
                     <select 
@@ -1659,20 +1863,72 @@ export default function Scoring() {
                   )}
 
                   {pendingBall.wicketType === 'run out' && (
-                    <div className="space-y-2 animate-fadeIn">
-                      <label className="text-[9px] font-black uppercase tracking-widest text-text-dim block">Select Who is Run Out</label>
-                      <select 
-                        value={pendingBall.outBatsmanId || match?.strikerId || ''} 
-                        onChange={e => setPendingBall({ ...pendingBall, outBatsmanId: e.target.value })}
-                        className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-xs font-black uppercase italic text-white outline-none focus:border-red-500 transition-all cursor-pointer"
-                      >
-                        {match?.strikerId && (
-                          <option value={match.strikerId}>{match.strikerName} (Striker)</option>
+                    <div className="space-y-4 animate-fadeIn">
+                      <div className="space-y-2">
+                        <label className="text-[9px] font-black uppercase tracking-widest text-text-dim block">Select Who is Run Out</label>
+                        <select 
+                          value={pendingBall.outBatsmanId || match?.strikerId || ''} 
+                          onChange={e => setPendingBall({ ...pendingBall, outBatsmanId: e.target.value })}
+                          className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-xs font-black uppercase italic text-white outline-none focus:border-red-500 transition-all cursor-pointer"
+                        >
+                          {match?.strikerId && (
+                            <option value={match.strikerId}>{match.strikerName} (Striker)</option>
+                          )}
+                          {match?.nonStrikerId && (
+                            <option value={match.nonStrikerId}>{match.nonStrikerName} (Non-Striker)</option>
+                          )}
+                        </select>
+                      </div>
+                      <div className="space-y-2">
+                        <label className="text-[9px] font-black uppercase tracking-widest text-text-dim block">Completed Runs</label>
+                        <select 
+                          value={pendingBall.runs || 0} 
+                          onChange={e => setPendingBall({ ...pendingBall, runs: Number(e.target.value) })}
+                          className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-xs font-black uppercase italic text-white outline-none focus:border-red-500 transition-all cursor-pointer"
+                        >
+                          <option value={0}>0 Runs</option>
+                          <option value={1}>1 Run</option>
+                          <option value={2}>2 Runs</option>
+                          <option value={3}>3 Runs</option>
+                          <option value={4}>4 Runs</option>
+                        </select>
+                      </div>
+                      <div className="space-y-4 pt-2">
+                        <div className="space-y-2">
+                          <label className="text-[9px] font-black uppercase tracking-widest text-text-dim block">Credit Runs To</label>
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setPendingBall({ ...pendingBall, extraType: null })}
+                              className={`flex-1 py-3 rounded-xl border text-xs font-black uppercase transition-all ${!pendingBall.extraType ? 'bg-brand/10 border-brand/20 text-brand' : 'bg-white/5 border-white/10 text-white/50 hover:bg-white/10'}`}
+                            >
+                              Batsman
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPendingBall({ ...pendingBall, extraType: pendingBall.extraType || 'bye' })}
+                              className={`flex-1 py-3 rounded-xl border text-xs font-black uppercase transition-all ${pendingBall.extraType ? 'bg-amber-500/10 border-amber-500/20 text-amber-500' : 'bg-white/5 border-white/10 text-white/50 hover:bg-white/10'}`}
+                            >
+                              Extras
+                            </button>
+                          </div>
+                        </div>
+                        {pendingBall.extraType && (
+                          <div className="space-y-2 animate-fadeIn">
+                            <label className="text-[9px] font-black uppercase tracking-widest text-text-dim block">Extra Type</label>
+                            <select 
+                              value={pendingBall.extraType} 
+                              onChange={e => setPendingBall({ ...pendingBall, extraType: e.target.value as any })}
+                              className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-xs font-black uppercase italic text-white outline-none focus:border-amber-500 transition-all cursor-pointer"
+                            >
+                              <option value="wide">Wide (WD)</option>
+                              <option value="nb">No Ball (NB)</option>
+                              <option value="lb">Leg Bye (LB)</option>
+                              <option value="bye">Bye (B)</option>
+                            </select>
+                          </div>
                         )}
-                        {match?.nonStrikerId && (
-                          <option value={match.nonStrikerId}>{match.nonStrikerName} (Non-Striker)</option>
-                        )}
-                      </select>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1700,6 +1956,49 @@ export default function Scoring() {
                 </div>
               )}
 
+              {pendingBall.isWicket && (
+                <div className="space-y-4">
+                  <div className="space-y-3">
+                    <label className="text-[9px] font-black uppercase tracking-widest text-text-dim text-center block">Scorer Notes (Optional)</label>
+                    <input 
+                      type="text"
+                      value={pendingBall.scorerNotes || ''} 
+                      onChange={e => setPendingBall({ ...pendingBall, scorerNotes: e.target.value })}
+                      placeholder="e.g. Caught near boundary"
+                      className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-xs font-bold text-white outline-none focus:border-red-500 transition-all text-center"
+                    />
+                  </div>
+                  
+                  <div className="space-y-2">
+                    <label className="text-[9px] font-black uppercase tracking-widest text-text-dim text-center block">Next To Strike</label>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPendingBall({ ...pendingBall, nextStrikerType: 'incoming' })}
+                        className={`flex-1 py-3 rounded-xl border text-xs font-black uppercase transition-all ${
+                          (pendingBall.nextStrikerType || defaultNextStriker) === 'incoming' 
+                            ? 'bg-brand/10 border-brand/20 text-brand' 
+                            : 'bg-white/5 border-white/10 text-white/50 hover:bg-white/10'
+                        }`}
+                      >
+                        New Batter
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPendingBall({ ...pendingBall, nextStrikerType: 'remaining' })}
+                        className={`flex-1 py-3 rounded-xl border text-xs font-black uppercase transition-all ${
+                          (pendingBall.nextStrikerType || defaultNextStriker) === 'remaining' 
+                            ? 'bg-brand/10 border-brand/20 text-brand' 
+                            : 'bg-white/5 border-white/10 text-white/50 hover:bg-white/10'
+                        }`}
+                      >
+                        Remaining
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="flex gap-4">
                 <button 
                   onClick={() => setPendingBall(null)}
@@ -1717,7 +2016,10 @@ export default function Scoring() {
                       pendingBall.wicketType || 'bowled',
                       pendingBall.fielderId || null,
                       pendingBall.fielderName || null,
-                      pendingBall.outBatsmanId || null
+                      pendingBall.outBatsmanId || null,
+                      pendingBall.scorerNotes || null,
+                      pendingBall.nextStrikerType || null,
+                      pendingBall.physicalRunsOverride || null
                     );
                     setPendingBall(null);
                   }}
@@ -1887,15 +2189,15 @@ export default function Scoring() {
                 <p className="text-[10px] font-bold uppercase tracking-widest text-text-dim">How many runs were scored?</p>
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
-                {[1, 2, 3, 4, 5, 6].map(run => (
+              <div className="grid grid-cols-4 gap-2">
+                {[0, 1, 2, 3, 4, 5, 6].map(run => (
                   <button 
                     key={run}
                     onClick={() => {
                       handleRecordBall(run, showExtrasSelection.type);
                       setShowExtrasSelection(null);
                     }}
-                    className="h-16 bg-white/5 border border-white/5 rounded-2xl flex items-center justify-center font-black italic text-xl hover:bg-brand hover:text-black transition-all"
+                    className="h-14 bg-white/5 border border-white/5 rounded-2xl flex items-center justify-center font-black italic text-lg hover:bg-brand hover:text-black transition-all"
                   >
                     {run}
                   </button>
@@ -1908,6 +2210,86 @@ export default function Scoring() {
               >
                 Cancel
               </button>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Net Runs Modal */}
+      <AnimatePresence>
+        {showNetSelection && (
+          <div className="fixed inset-0 z-[70] flex items-center justify-center p-4">
+            <motion.div 
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="absolute inset-0 bg-black/80 backdrop-blur-sm"
+              onClick={() => setShowNetSelection(false)}
+            />
+            <motion.div 
+              initial={{ opacity: 0, scale: 0.9, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.9, y: 20 }}
+              className="relative bg-[#242424] border border-white/10 rounded-[2.5rem] p-8 w-full max-w-sm shadow-2xl space-y-6"
+            >
+              <div className="text-center space-y-2">
+                <h3 className="text-xl font-black uppercase italic text-white tracking-tight">Indoor Net Runs</h3>
+                <p className="text-[10px] font-bold uppercase tracking-widest text-text-dim">Select Net hit and Player runs</p>
+              </div>
+
+              <div className="space-y-3">
+                <label className="text-[10px] font-black uppercase tracking-widest text-text-dim text-center block">Hit On Net</label>
+                <div className="flex gap-2">
+                   {[1, 2, 3].map(n => (
+                     <button
+                       key={`net-${n}`}
+                       onClick={() => setSelectedNetRuns(n)}
+                       className={`flex-1 h-12 rounded-xl flex items-center justify-center font-black italic text-lg transition-all border ${selectedNetRuns === n ? 'bg-brand text-black border-brand' : 'bg-white/5 border-white/10 text-white hover:bg-white/10'}`}
+                     >
+                       {n}
+                     </button>
+                   ))}
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <label className="text-[10px] font-black uppercase tracking-widest text-text-dim text-center block">Player Runs</label>
+                <div className="grid grid-cols-3 gap-2">
+                   {[1, 2, 3, 4, 5, 6].map(n => (
+                     <button
+                       key={`player-${n}`}
+                       onClick={() => setSelectedPlayerRuns(n)}
+                       className={`h-12 rounded-xl flex items-center justify-center font-black italic text-lg transition-all border ${selectedPlayerRuns === n ? 'bg-brand text-black border-brand' : 'bg-white/5 border-white/10 text-white hover:bg-white/10'}`}
+                     >
+                       {n}
+                     </button>
+                   ))}
+                </div>
+              </div>
+
+              <div className="flex gap-4 pt-2">
+                <button 
+                  onClick={() => setShowNetSelection(false)}
+                  className="flex-1 py-4 bg-white/5 text-white rounded-2xl font-black uppercase italic tracking-widest text-[10px] hover:bg-white/10 transition-all flex items-center justify-center gap-2"
+                >
+                  <X size={14} /> Cancel
+                </button>
+                <button 
+                  disabled={selectedNetRuns === null || selectedPlayerRuns === null}
+                  onClick={() => {
+                    if (selectedNetRuns === null || selectedPlayerRuns === null) return;
+                    const totalRuns = selectedNetRuns + selectedPlayerRuns;
+                    handleRecordBall(totalRuns, null, false, `Net: ${selectedNetRuns}, Player: ${selectedPlayerRuns}`, selectedPlayerRuns);
+                    setShowNetSelection(false);
+                    setSelectedNetRuns(null);
+                    setSelectedPlayerRuns(null);
+                  }}
+                  className={`flex-1 py-4 rounded-2xl font-black uppercase italic tracking-widest text-[10px] transition-all flex items-center justify-center gap-2 ${selectedNetRuns !== null && selectedPlayerRuns !== null ? 'bg-brand text-black hover:bg-white' : 'bg-white/5 text-white/20 cursor-not-allowed'}`}
+                >
+                  <Check size={14} /> Confirm
+                </button>
+              </div>
+
             </motion.div>
           </div>
         )}
@@ -1938,6 +2320,26 @@ export default function Scoring() {
                 <p className="text-sm font-medium text-text-dim">
                   This will finalize the match result and update career statistics for all players. This action cannot be undone.
                 </p>
+                
+                {potmCandidates.length > 0 && (
+                  <div className="w-full text-left space-y-2 mt-2">
+                    <label className="text-[10px] font-black uppercase tracking-widest text-brand">Player of the Match</label>
+                    <div className="relative">
+                      <select 
+                        value={selectedPotmId || ''}
+                        onChange={(e) => setSelectedPotmId(e.target.value)}
+                        className="w-full appearance-none bg-[#111] border border-white/10 rounded-xl px-4 py-3 text-sm font-bold text-white outline-none focus:border-brand transition-colors"
+                      >
+                        {potmCandidates.map(c => (
+                          <option key={c.id} value={c.id}>
+                            {c.name} ({c.runs} Runs, {c.wickets} Wickets)
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown className="absolute right-4 top-1/2 -translate-y-1/2 w-4 h-4 text-white/40 pointer-events-none" />
+                    </div>
+                  </div>
+                )}
               </div>
               <div className="flex gap-4">
                 <button 

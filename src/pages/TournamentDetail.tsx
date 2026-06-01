@@ -54,6 +54,7 @@ import {
   Medal,
   Crown,
   TrendingUp,
+  Trophy,
 } from "lucide-react";
 import ImageCropper, { compressAndResizeFile } from "../components/ImageCropper";
 import Markdown from "react-markdown";
@@ -4462,6 +4463,12 @@ function MatchDetailsModal({
               {match.teamAName} <span className="text-brand">Vs</span>{" "}
               {match.teamBName}
             </p>
+            {match.status === "completed" && match.potmName && (
+               <div className="ml-4 mt-2 inline-flex items-center gap-1.5 px-3 py-1 bg-amber-500/10 border border-amber-500/20 rounded-full">
+                 <Trophy size={10} className="text-amber-500" />
+                 <span className="text-[9px] font-black uppercase text-amber-500 tracking-[0.2em] italic">POTM: {match.potmName}</span>
+               </div>
+            )}
           </div>
           <button
             onClick={onClose}
@@ -5070,6 +5077,7 @@ function MatchDetailsModal({
                                       nameKey="name"
                                       stroke="#1A1A1A"
                                       strokeWidth={2}
+                                      isAnimationActive={false}
                                       label={({ name, value }) =>
                                         `${name} (${value})`
                                       }
@@ -5079,6 +5087,7 @@ function MatchDetailsModal({
                                         <Cell
                                           key={`cell-${index}`}
                                           fill={COLORS[index % COLORS.length]}
+                                          className="wagon-wheel-segment"
                                         />
                                       ))}
                                     </Pie>
@@ -6150,6 +6159,11 @@ function MatchesSection({
                 {match.status === "completed" && match.aiSummary && (
                   <span className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[8px] font-black uppercase tracking-wider bg-brand/10 text-brand border border-brand/20 ml-1" title="AI Match Summary Available">
                     <Check size={8} strokeWidth={4} /> AI Summary
+                  </span>
+                )}
+                {match.status === "completed" && match.potmName && (
+                  <span className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[8px] font-black uppercase tracking-wider bg-amber-500/10 text-amber-500 border border-amber-500/20 ml-1" title={`Player of the Match: ${match.potmName}`}>
+                    <Trophy size={8} strokeWidth={4} /> POTM: {match.potmName}
                   </span>
                 )}
               </div>
