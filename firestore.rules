@@ -29,7 +29,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isSignedIn() && (
-        (request.auth.token.email == 'ali.ammar.rizvi13@gmail.com') ||
+        (request.auth.token.email == 'ali.ammar.rizvi13@gmail.com' && request.auth.token.email_verified == true) ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') == 'admin')
       );
@@ -156,10 +156,68 @@ service cloud.firestore {
              (!('battingFirst' in data) || data.battingFirst == null || data.battingFirst in ['teamA', 'teamB']);
     }
 
+    function isPlayerProtectedFieldChanged() {
+      return incoming().diff(existing()).affectedKeys().hasAny([
+        'teamId',
+        'userId',
+        'matchesPlayed',
+        'totalRuns',
+        'totalBallsFaced',
+        'totalDismissals',
+        'centuries',
+        'halfCenturies',
+        'highestScore',
+        'fours',
+        'sixes',
+        'totalWickets',
+        'totalRunsConceded',
+        'totalBallsBowled',
+        'maidens',
+        'fourWicketHauls',
+        'fiveWicketHauls',
+        'bestBowlingFigures',
+        'strikeRate',
+        'economyRate',
+        'battingAverage',
+        'bowlingAverage',
+        'matchLogs'
+      ]);
+    }
+
     function isValidBall(data) {
-       return data.runs >= 0 && data.runs <= 7 &&
+       return data.runs is number && data.runs >= 0 && data.runs <= 9 &&
+              (!('extra' in data) || (data.extra is number && data.extra >= 0 && data.extra <= 7)) &&
               (!('extraType' in data) || data.extraType == null || data.extraType in ['wide', 'nb', 'lb', 'bye']) &&
-              data.isWicket is bool;
+              data.isWicket is bool &&
+              (!('wicketType' in data) || data.wicketType == null || (data.wicketType is string && data.wicketType.size() <= 50)) &&
+              (!('isFreeHit' in data) || data.isFreeHit is bool) &&
+              (!('swappedPlayers' in data) || data.swappedPlayers is bool) &&
+              (!('innings' in data) || data.innings is number) &&
+              (!('over' in data) || data.over is number) &&
+              (!('ballNum' in data) || data.ballNum is number) &&
+              (!('timestamp' in data) || (data.timestamp is string && data.timestamp.size() <= 50)) &&
+              (!('scorerNotes' in data) || data.scorerNotes == null || (data.scorerNotes is string && data.scorerNotes.size() <= 500)) &&
+              (!('region' in data) || data.region == null || (data.region is string && data.region.size() <= 100)) &&
+              (!('commentary' in data) || data.commentary == null || (data.commentary is string && data.commentary.size() <= 1000)) &&
+              (!('fielderId' in data) || data.fielderId == null || isValidId(data.fielderId)) &&
+              (!('fielderName' in data) || data.fielderName == null || (data.fielderName is string && data.fielderName.size() <= 100)) &&
+              (!('outBatsmanId' in data) || data.outBatsmanId == null || isValidId(data.outBatsmanId)) &&
+              (!('strikerId' in data) || data.strikerId == null || isValidId(data.strikerId)) &&
+              (!('nonStrikerId' in data) || data.nonStrikerId == null || isValidId(data.nonStrikerId)) &&
+              (!('bowlerId' in data) || data.bowlerId == null || isValidId(data.bowlerId)) &&
+              (!('strikerName' in data) || data.strikerName == null || (data.strikerName is string && data.strikerName.size() <= 100)) &&
+              (!('nonStrikerName' in data) || data.nonStrikerName == null || (data.nonStrikerName is string && data.nonStrikerName.size() <= 100)) &&
+              (!('bowlerName' in data) || data.bowlerName == null || (data.bowlerName is string && data.bowlerName.size() <= 100)) &&
+              (!('strikerRole' in data) || data.strikerRole == null || (data.strikerRole is string && data.strikerRole.size() <= 50)) &&
+              (!('nonStrikerRole' in data) || data.nonStrikerRole == null || (data.nonStrikerRole is string && data.nonStrikerRole.size() <= 50)) &&
+              (!('bowlerRole' in data) || data.bowlerRole == null || (data.bowlerRole is string && data.bowlerRole.size() <= 50)) &&
+              (!('strikerPhotoUrl' in data) || data.strikerPhotoUrl == null || (data.strikerPhotoUrl is string && data.strikerPhotoUrl.size() <= 500000)) &&
+              (!('nonStrikerPhotoUrl' in data) || data.nonStrikerPhotoUrl == null || (data.nonStrikerPhotoUrl is string && data.nonStrikerPhotoUrl.size() <= 500000)) &&
+              (!('bowlerPhotoUrl' in data) || data.bowlerPhotoUrl == null || (data.bowlerPhotoUrl is string && data.bowlerPhotoUrl.size() <= 500000)) &&
+              (!('prevStrikerRuns' in data) || data.prevStrikerRuns is number) &&
+              (!('prevStrikerBalls' in data) || data.prevStrikerBalls is number) &&
+              (!('prevNonStrikerRuns' in data) || data.prevNonStrikerRuns is number) &&
+              (!('prevNonStrikerBalls' in data) || data.prevNonStrikerBalls is number);
     }
 
     function isValidInvitation(data) {
@@ -190,11 +248,143 @@ service cloud.firestore {
              (!('createdAt' in data) || data.createdAt is string);
     }
 
+    function isVerifiedInvitedEmail(inv) {
+      return isSignedIn() &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.email is string &&
+             request.auth.token.email.size() > 0 &&
+             inv.get('invitedEmail', '') is string &&
+             inv.get('invitedEmail', '').size() > 0 &&
+             inv.get('invitedEmail', '').lower() == request.auth.token.email.lower();
+    }
+
+    function isValidInvitedPlayerData(data, invBefore) {
+      return isValidPlayer(data) &&
+             data.keys().hasOnly([
+               'name',
+               'email',
+               'userId',
+               'teamId',
+               'tournamentId',
+               'invitationId',
+               'role',
+               'photoUrl',
+               'matchesPlayed',
+               'totalRuns',
+               'totalBallsFaced',
+               'totalDismissals',
+               'centuries',
+               'halfCenturies',
+               'highestScore',
+               'totalWickets',
+               'totalRunsConceded',
+               'totalBallsBowled',
+               'fiveWicketHauls',
+               'bestBowlingFigures',
+               'strikeRate',
+               'economyRate',
+               'battingAverage',
+               'bowlingAverage'
+             ]) &&
+             data.get('userId', '') == request.auth.uid &&
+             data.get('email', '') is string &&
+             data.get('email', '').lower() == request.auth.token.email.lower() &&
+             data.get('teamId', '') == invBefore.get('teamId', '') &&
+             data.get('tournamentId', '') == invBefore.get('tournamentId', '') &&
+             data.get('matchesPlayed', -1) == 0 &&
+             data.get('totalRuns', -1) == 0 &&
+             data.get('totalBallsFaced', -1) == 0 &&
+             data.get('totalDismissals', -1) == 0 &&
+             data.get('centuries', -1) == 0 &&
+             data.get('halfCenturies', -1) == 0 &&
+             data.get('highestScore', -1) == 0 &&
+             data.get('totalWickets', -1) == 0 &&
+             data.get('totalRunsConceded', -1) == 0 &&
+             data.get('totalBallsBowled', -1) == 0 &&
+             data.get('fiveWicketHauls', -1) == 0 &&
+             data.get('strikeRate', -1) == 0 &&
+             data.get('economyRate', -1) == 0 &&
+             data.get('battingAverage', -1) == 0 &&
+             data.get('bowlingAverage', -1) == 0 &&
+             data.get('bestBowlingFigures', '') in ['0/0', '-'];
+    }
+
+    function isInvitedPlayerCreateChecked(invId, data) {
+      let invPath = /databases/$(database)/documents/invitations/$(invId);
+      return exists(invPath) &&
+             isVerifiedInvitedEmail(get(invPath).data) &&
+             get(invPath).data.get('status', '') == 'pending' &&
+             isValidInvitedPlayerData(data, get(invPath).data) &&
+             getAfter(invPath).data.get('status', '') == 'accepted';
+    }
+
+    function isInvitedPlayerCreate(playerId, data) {
+      return isSignedIn() &&
+             'invitationId' in data &&
+             data.invitationId is string &&
+             isValidId(data.invitationId) &&
+             playerId == 'inv_' + data.invitationId &&
+             isInvitedPlayerCreateChecked(data.invitationId, data);
+    }
+
+    function isValidInvitedAccept(invitationId, invBefore) {
+      let pid = 'inv_' + invitationId;
+      let playerPath = /databases/$(database)/documents/players/$(pid);
+      return isValidId(invitationId) &&
+             !exists(playerPath) &&
+             existsAfter(playerPath) &&
+             getAfter(playerPath).data.get('userId', '') == request.auth.uid &&
+             getAfter(playerPath).data.get('teamId', '') == invBefore.get('teamId', '') &&
+             getAfter(playerPath).data.get('tournamentId', '') == invBefore.get('tournamentId', '') &&
+             getAfter(playerPath).data.get('invitationId', '') == invitationId;
+    }
+
+    function isInvitedTeamPlayerAddChecked(teamId, added) {
+      let pid = added.get('id', '');
+      let invId = pid[4:pid.size()];
+      let playerPath = /databases/$(database)/documents/players/$(pid);
+      let invPath = /databases/$(database)/documents/invitations/$(invId);
+      return isValidId(invId) &&
+             added.keys().hasOnly(['id', 'name', 'photoUrl']) &&
+             exists(invPath) &&
+             isVerifiedInvitedEmail(get(invPath).data) &&
+             get(invPath).data.get('status', '') == 'pending' &&
+             get(invPath).data.get('teamId', '') == teamId &&
+             get(invPath).data.get('tournamentId', '') == existing().get('tournamentId', '') &&
+             getAfter(invPath).data.get('status', '') == 'accepted' &&
+             !exists(playerPath) &&
+             existsAfter(playerPath) &&
+             getAfter(playerPath).data.get('userId', '') == request.auth.uid &&
+             getAfter(playerPath).data.get('teamId', '') == teamId &&
+             getAfter(playerPath).data.get('tournamentId', '') == existing().get('tournamentId', '') &&
+             getAfter(playerPath).data.get('invitationId', '') == invId &&
+             added.get('name', '') == getAfter(playerPath).data.get('name', '') &&
+             added.get('photoUrl', null) == getAfter(playerPath).data.get('photoUrl', null);
+    }
+
+    function isInvitedTeamPlayerAdd(teamId) {
+      let oldPlayers = existing().get('players', []);
+      let newPlayers = incoming().get('players', []);
+      let addedList = newPlayers.removeAll(oldPlayers);
+      return isSignedIn() &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['players']) &&
+             oldPlayers is list &&
+             newPlayers is list &&
+             newPlayers.size() == oldPlayers.size() + 1 &&
+             newPlayers.hasAll(oldPlayers) &&
+             addedList.size() == 1 &&
+             addedList[0] is map &&
+             addedList[0].get('id', '') is string &&
+             addedList[0].get('id', '').size() > 4 &&
+             addedList[0].get('id', '').matches('^inv_[a-zA-Z0-9_\\-]+$') &&
+             isInvitedTeamPlayerAddChecked(teamId, addedList[0]);
+    }
+
     // --- Collection Routes ---
 
     match /users/{userId} {
-      allow get: if true;
-      allow list: if true;
+      allow get: if isSignedIn();
+      allow list: if isSignedIn();
       allow create: if isOwner(userId) && isValidUser(incoming()) && incoming().get('role', 'user') == 'user';
       
       allow update: if (isAdmin() && isValidUserData(incoming())) || 
@@ -207,23 +397,32 @@ service cloud.firestore {
       allow get: if true;
       allow list: if true;
       allow create: if isSignedIn() && incoming().organizerId == request.auth.uid;
-      allow update: if isAdmin() || isTournamentOfficial(tournamentId);
-      allow delete: if isAdmin() || isTournamentOfficial(tournamentId);
+      allow update: if isAdmin() ||
+                    isTournamentOrganizer(tournamentId) ||
+                    (isTournamentOfficial(tournamentId) && !incoming().diff(existing()).affectedKeys().hasAny(['organizerId', 'scorers']));
+      allow delete: if isAdmin() || isTournamentOrganizer(tournamentId);
     }
 
     // RESTORED SECURITY: Locked down from "if isSignedIn()"
     match /teams/{teamId} {
       allow get, list: if true;
       allow create: if isAdmin() || isTournamentOrganizer(incoming().get('tournamentId', ''));
-      allow update: if isAdmin() || isTournamentOrganizer(existing().get('tournamentId', '')); 
+      allow update: if isAdmin() ||
+                    isTournamentOrganizer(existing().get('tournamentId', '')) ||
+                    isInvitedTeamPlayerAdd(teamId);
       allow delete: if isAdmin() || isTournamentOrganizer(existing().get('tournamentId', ''));
     }
 
     // RESTORED SECURITY: Locked down from "if isSignedIn()"
     match /players/{playerId} {
       allow get, list: if true;
-      allow create: if isSignedIn() && isTeamOrganizer(incoming().get('teamId', ''));
-      allow update: if isAdmin() || isTeamOrganizer(existing().get('teamId', '')) || isOwner(existing().get('userId', ''));
+      allow create: if isSignedIn() && (
+        isInvitedPlayerCreate(playerId, incoming()) ||
+        isTeamOrganizer(incoming().get('teamId', ''))
+      );
+      allow update: if isAdmin() ||
+                    isTeamOrganizer(existing().get('teamId', '')) ||
+                    (isOwner(existing().get('userId', '')) && !isPlayerProtectedFieldChanged());
       allow delete: if isAdmin() || isTeamOrganizer(existing().get('teamId', ''));
     }
 
@@ -232,25 +431,59 @@ service cloud.firestore {
       allow get, list: if true;
       allow create: if isAdmin() || isTournamentOfficial(incoming().get('tournamentId', ''));
       allow update: if isAdmin() || isTournamentOfficial(existing().get('tournamentId', ''));
-      allow delete: if isAdmin() || isOwner(existing().get('organizerId', ''));
+      allow delete: if isAdmin() || isOwner(existing().get('organizerId', '')) || isTournamentOrganizer(existing().get('tournamentId', ''));
 
       match /balls/{ballId} {
         allow get, list: if true;
-        allow create: if isAdmin() || isMatchOrganizer(matchId);
-        allow update: if isAdmin() || isMatchOrganizer(matchId);
+        allow create: if (isAdmin() || isMatchOrganizer(matchId)) && isValidBall(incoming());
+        allow update: if (isAdmin() || isMatchOrganizer(matchId)) && isValidBall(incoming());
         allow delete: if isAdmin() || isMatchOrganizer(matchId);
       }
     }
 
     // RESTORED SECURITY: Locked down from "if isSignedIn()"
     match /invitations/{invitationId} {
-       allow read: if true;
+       allow get: if isSignedIn() && (
+         isAdmin() ||
+         ('tournamentId' in existing() && isTournamentOrganizer(existing().tournamentId)) ||
+         (
+           request.auth.token.email is string &&
+           request.auth.token.email.size() > 0 &&
+           existing().get('invitedEmail', '') is string &&
+           existing().get('invitedEmail', '').lower() == request.auth.token.email.lower()
+         )
+       );
+       allow list: if isSignedIn() && (
+         isAdmin() ||
+         ('tournamentId' in existing() && isTournamentOrganizer(existing().tournamentId)) ||
+         (
+           request.auth.token.email is string &&
+           request.auth.token.email.size() > 0 &&
+           existing().get('invitedEmail', '') == request.auth.token.email
+         )
+       );
        allow create: if isAdmin() || isTournamentOrganizer(incoming().get('tournamentId', ''));
-       allow update: if isAdmin() || isTournamentOrganizer(existing().get('tournamentId', '')) || request.auth.token.email == existing().get('invitedEmail', '');
+       allow update: if isSignedIn() && (
+         isAdmin() ||
+         isTournamentOrganizer(existing().get('tournamentId', '')) ||
+         (
+           isVerifiedInvitedEmail(existing()) &&
+           existing().get('status', '') == 'pending' &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['status']) &&
+           (
+             incoming().status == 'declined' ||
+             (incoming().status == 'accepted' && isValidInvitedAccept(invitationId, existing()))
+           )
+         )
+       );
     }
 
     match /joinRequests/{requestId} {
-       allow read: if true;
+       allow read: if isSignedIn() && (
+         isAdmin() ||
+         existing().get('userId', '') == request.auth.uid ||
+         ('tournamentId' in existing() && isTournamentOrganizer(existing().tournamentId))
+       );
        allow create: if isSignedIn() && isValidJoinRequest(incoming());
        allow update: if isSignedIn() && (isOwner(existing().userId) || isTournamentOrganizer(existing().tournamentId)) &&
                      (

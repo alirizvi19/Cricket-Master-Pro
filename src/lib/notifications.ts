@@ -1,20 +1,18 @@
-// src/lib/notifications.ts
-import { 
-  collection, 
-  query, 
-  where, 
-  getDocs, 
-  getDoc, 
-  addDoc, 
-  updateDoc, 
-  doc, 
-  deleteDoc, 
-  onSnapshot, 
-  orderBy, 
-  writeBatch 
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
+import {
+  collection,
+  query,
+  where,
+  getDocs,
+  getDoc,
+  addDoc,
+  updateDoc,
+  doc,
+  deleteDoc,
+  onSnapshot,
+  writeBatch,
 } from 'firebase/firestore';
 import { db, auth, handleFirestoreError, OperationType } from './firebase';
-import { useState, useEffect } from 'react';
 
 export interface Notification {
   id: string;
@@ -29,6 +27,18 @@ export interface Notification {
   createdAt: string;
 }
 
+interface NotificationsContextValue {
+  notifications: Notification[];
+  unreadCount: number;
+  loading: boolean;
+  markAsRead: (notificationId: string) => Promise<void>;
+  markAllAsRead: () => Promise<void>;
+  deleteNotification: (notificationId: string) => Promise<void>;
+  clearAll: () => Promise<void>;
+}
+
+const NotificationsContext = createContext<NotificationsContextValue | null>(null);
+
 /**
  * Creates notification documents in Firestore for all participants, organizer,
  * and scorers of a match when it goes live.
@@ -37,74 +47,58 @@ export async function sendMatchStartNotifications(match: any, tournamentName: st
   try {
     const userIdsToNotify = new Set<string>();
 
-    // 1. Fetch the tournament document to get the organizer ID and tournament scorers
-    if (match.tournamentId) {
-      const tournamentRef = doc(db, 'tournaments', match.tournamentId);
-      const tournamentSnap = await getDoc(tournamentRef);
-      if (tournamentSnap.exists()) {
-        const tournamentData = tournamentSnap.data();
-        
-        // Notify organizer
-        if (tournamentData.organizerId) {
-          userIdsToNotify.add(tournamentData.organizerId);
-        }
-        
-        // Notify scorers
-        if (Array.isArray(tournamentData.scorers)) {
-          tournamentData.scorers.forEach((scorerId: string) => {
-            if (scorerId) userIdsToNotify.add(scorerId);
-          });
-        }
+    const tournamentPromise = match.tournamentId
+      ? getDoc(doc(db, 'tournaments', match.tournamentId))
+      : Promise.resolve(null);
+    const teamAPlayersPromise = match.teamAId
+      ? getDocs(query(collection(db, 'players'), where('teamId', '==', match.teamAId)))
+      : Promise.resolve(null);
+    const teamBPlayersPromise = match.teamBId
+      ? getDocs(query(collection(db, 'players'), where('teamId', '==', match.teamBId)))
+      : Promise.resolve(null);
+
+    const [tournamentSnap, teamAPlayersSnap, teamBPlayersSnap] = await Promise.all([
+      tournamentPromise,
+      teamAPlayersPromise,
+      teamBPlayersPromise,
+    ]);
+
+    if (tournamentSnap && tournamentSnap.exists()) {
+      const tournamentData = tournamentSnap.data();
+      if (tournamentData.organizerId) {
+        userIdsToNotify.add(tournamentData.organizerId);
+      }
+      if (Array.isArray(tournamentData.scorers)) {
+        tournamentData.scorers.forEach((scorerId: string) => {
+          if (scorerId) userIdsToNotify.add(scorerId);
+        });
       }
     }
 
-    // 2. Fetch players registered for Team A and Team B to notify them
-    // Users associated with players in Team A
-    if (match.teamAId) {
-      const teamAPlayersQuery = query(
-        collection(db, 'players'), 
-        where('teamId', '==', match.teamAId)
-      );
-      const teamAPlayersSnap = await getDocs(teamAPlayersQuery);
-      teamAPlayersSnap.docs.forEach((d) => {
-        const pData = d.data();
-        if (pData.userId) {
-          userIdsToNotify.add(pData.userId);
-        }
-      });
-    }
+    teamAPlayersSnap?.docs.forEach((d) => {
+      const pData = d.data();
+      if (pData.userId) userIdsToNotify.add(pData.userId);
+    });
 
-    // Users associated with players in Team B
-    if (match.teamBId) {
-      const teamBPlayersQuery = query(
-        collection(db, 'players'), 
-        where('teamId', '==', match.teamBId)
-      );
-      const teamBPlayersSnap = await getDocs(teamBPlayersQuery);
-      teamBPlayersSnap.docs.forEach((d) => {
-        const pData = d.data();
-        if (pData.userId) {
-          userIdsToNotify.add(pData.userId);
-        }
-      });
-    }
+    teamBPlayersSnap?.docs.forEach((d) => {
+      const pData = d.data();
+      if (pData.userId) userIdsToNotify.add(pData.userId);
+    });
 
-    // 3. Write notifications for all identified user IDs in Firestore
-    const promises = Array.from(userIdsToNotify).map((userId) => {
-      return addDoc(collection(db, 'notifications'), {
+    const promises = Array.from(userIdsToNotify).map((userId) =>
+      addDoc(collection(db, 'notifications'), {
         userId,
-        title: 'Match is Live! 🏏',
-        message: `${match.teamAName || 'Team A'} vs ${match.teamBName || 'Team B'} is starting now in "${tournamentName}"!`,
+        title: 'Match is Live',
+        message: `${match.teamAName || 'Team A'} vs ${match.teamBName || 'Team B'} is starting now in "${tournamentName}".`,
         matchId: match.id || '',
         tournamentId: match.tournamentId || '',
         type: 'match_start',
         read: false,
         createdAt: new Date().toISOString(),
-      });
-    });
+      })
+    );
 
     await Promise.all(promises);
-    console.log(`Successfully sent match start notifications to ${userIdsToNotify.size} users.`);
   } catch (err) {
     console.error('Error sending match start notifications:', err);
   }
@@ -113,7 +107,7 @@ export async function sendMatchStartNotifications(match: any, tournamentName: st
 /**
  * Custom React Hook to listen and interact with a user's notifications in real-time.
  */
-export function useNotifications(userId: string | undefined) {
+export function useNotifications(userId: string | undefined): NotificationsContextValue {
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -124,26 +118,21 @@ export function useNotifications(userId: string | undefined) {
       return;
     }
 
-    // Guard: Only subscribe if the Firebase client is authenticated as the requested user.
     if (!auth.currentUser || auth.currentUser.uid !== userId) {
+      setLoading(false);
       return;
     }
 
     setLoading(true);
-    const q = query(
-      collection(db, 'notifications'),
-      where('userId', '==', userId)
-    );
+    const q = query(collection(db, 'notifications'), where('userId', '==', userId));
 
     const unsubscribe = onSnapshot(
       q,
       (snapshot) => {
-        const list: Notification[] = snapshot.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...docSnap.data(),
-        } as Notification));
-        
-        // Client-side sort: newest first
+        const list: Notification[] = snapshot.docs.map(
+          (docSnap) => ({ id: docSnap.id, ...docSnap.data() } as Notification)
+        );
+
         list.sort((a, b) => {
           const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
           const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
@@ -158,8 +147,8 @@ export function useNotifications(userId: string | undefined) {
         setLoading(false);
         try {
           handleFirestoreError(err, OperationType.GET, 'notifications');
-        } catch (e) {
-          // Log and catch the formatted error
+        } catch {
+          // Swallow formatted error inside listener
         }
       }
     );
@@ -167,63 +156,84 @@ export function useNotifications(userId: string | undefined) {
     return () => unsubscribe();
   }, [userId]);
 
-  const markAsRead = async (notificationId: string) => {
+  const markAsRead = useCallback(async (notificationId: string) => {
     try {
-      const notificationRef = doc(db, 'notifications', notificationId);
-      await updateDoc(notificationRef, { read: true });
+      await updateDoc(doc(db, 'notifications', notificationId), { read: true });
     } catch (err) {
       console.error('Error marking notification as read:', err);
     }
-  };
+  }, []);
 
-  const markAllAsRead = async () => {
+  const markAllAsRead = useCallback(async () => {
     try {
       const unreadNotifications = notifications.filter((n) => !n.read);
       if (unreadNotifications.length === 0) return;
 
       const batch = writeBatch(db);
       unreadNotifications.forEach((n) => {
-        const ref = doc(db, 'notifications', n.id);
-        batch.update(ref, { read: true });
+        batch.update(doc(db, 'notifications', n.id), { read: true });
       });
       await batch.commit();
     } catch (err) {
       console.error('Error marking all notifications as read:', err);
     }
-  };
+  }, [notifications]);
 
-  const deleteNotification = async (notificationId: string) => {
+  const deleteNotification = useCallback(async (notificationId: string) => {
     try {
-      const notificationRef = doc(db, 'notifications', notificationId);
-      await deleteDoc(notificationRef);
+      await deleteDoc(doc(db, 'notifications', notificationId));
     } catch (err) {
       console.error('Error deleting notification:', err);
     }
-  };
+  }, []);
 
-  const clearAll = async () => {
+  const clearAll = useCallback(async () => {
     try {
       if (notifications.length === 0) return;
       const batch = writeBatch(db);
       notifications.forEach((n) => {
-        const ref = doc(db, 'notifications', n.id);
-        batch.delete(ref);
+        batch.delete(doc(db, 'notifications', n.id));
       });
       await batch.commit();
     } catch (err) {
       console.error('Error clearing notifications:', err);
     }
-  };
+  }, [notifications]);
 
-  const unreadCount = notifications.filter((n) => !n.read).length;
+  const unreadCount = useMemo(
+    () => notifications.filter((n) => !n.read).length,
+    [notifications]
+  );
 
-  return {
-    notifications,
-    unreadCount,
-    loading,
-    markAsRead,
-    markAllAsRead,
-    deleteNotification,
-    clearAll,
-  };
+  return useMemo(
+    () => ({
+      notifications,
+      unreadCount,
+      loading,
+      markAsRead,
+      markAllAsRead,
+      deleteNotification,
+      clearAll,
+    }),
+    [notifications, unreadCount, loading, markAsRead, markAllAsRead, deleteNotification, clearAll]
+  );
+}
+
+export function NotificationsProvider({
+  userId,
+  children,
+}: {
+  userId: string | undefined;
+  children: React.ReactNode;
+}) {
+  const value = useNotifications(userId);
+  return React.createElement(NotificationsContext.Provider, { value }, children);
+}
+
+export function useSharedNotifications(): NotificationsContextValue {
+  const ctx = useContext(NotificationsContext);
+  if (!ctx) {
+    throw new Error('useSharedNotifications must be used within a NotificationsProvider');
+  }
+  return ctx;
 }

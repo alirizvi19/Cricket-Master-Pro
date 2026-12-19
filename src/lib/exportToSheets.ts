@@ -1,22 +1,55 @@
 import { doc, getDoc, collection, getDocs, query, where } from 'firebase/firestore';
 import { db } from './firebase';
+import { sortAndNumberMatches } from './matchOrder';
+
+async function fetchPlayersByTeamIds(teamIds: string[]): Promise<Map<string, any[]>> {
+  const map = new Map<string, any[]>();
+  if (teamIds.length === 0) return map;
+
+  const chunks: string[][] = [];
+  for (let i = 0; i < teamIds.length; i += 10) {
+    chunks.push(teamIds.slice(i, i + 10));
+  }
+
+  const snaps = await Promise.all(
+    chunks.map((chunk) =>
+      getDocs(query(collection(db, 'players'), where('teamId', 'in', chunk)))
+    )
+  );
+
+  snaps.forEach((snap) => {
+    snap.docs.forEach((p) => {
+      const data = { id: p.id, ...(p.data() as any) };
+      const list = map.get(data.teamId) || [];
+      list.push(data);
+      map.set(data.teamId, list);
+    });
+  });
+
+  return map;
+}
 
 export async function exportTournamentToSheets(tournamentId: string, accessToken: string) {
-  // 1. Fetch data
-  const tournamentDoc = await getDoc(doc(db, 'tournaments', tournamentId));
+  // Fetch independent top-level documents in parallel
+  const [tournamentDoc, teamsSnap, matchesSnap] = await Promise.all([
+    getDoc(doc(db, 'tournaments', tournamentId)),
+    getDocs(query(collection(db, 'teams'), where('tournamentId', '==', tournamentId))),
+    getDocs(query(collection(db, 'matches'), where('tournamentId', '==', tournamentId))),
+  ]);
+
   if (!tournamentDoc.exists()) throw new Error('Tournament not found');
   const tournament = tournamentDoc.data();
 
-  const teamsSnap = await getDocs(query(collection(db, 'teams'), where('tournamentId', '==', tournamentId)));
-  const teams = teamsSnap.docs.map(d => ({ id: d.id, ...d.data() as any }));
+  const teams = teamsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+  const matches = sortAndNumberMatches(matchesSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) })));
 
-  const teamsWithPlayers = await Promise.all(teams.map(async t => {
-    const playersSnap = await getDocs(query(collection(db, 'players'), where('teamId', '==', t.id)));
-    t.fullPlayers = playersSnap.docs.map(p => ({ id: p.id, ...p.data() as any }));
-    return t;
+  // Fetch all players via chunked parallel queries instead of N+1 per team
+  const playersByTeam = await fetchPlayersByTeamIds(teams.map((t) => t.id));
+  const teamsWithPlayers = teams.map((t) => ({
+    ...t,
+    fullPlayers: playersByTeam.get(t.id) || [],
   }));
 
-  // 2. Create Sheet
   const createRes = await fetch('https://sheets.googleapis.com/v4/spreadsheets', {
     method: 'POST',
     headers: {
@@ -28,10 +61,11 @@ export async function exportTournamentToSheets(tournamentId: string, accessToken
         title: `Tournament Stats: ${tournament.name}`,
       },
       sheets: [
-        { properties: { title: "Teams & Matches" } },
-        { properties: { title: "Player Stats" } }
-      ]
-    })
+        { properties: { title: 'Teams' } },
+        { properties: { title: 'Matches' } },
+        { properties: { title: 'Player Stats' } },
+      ],
+    }),
   });
 
   if (!createRes.ok) {
@@ -43,27 +77,62 @@ export async function exportTournamentToSheets(tournamentId: string, accessToken
   const spreadsheetId = sheetData.spreadsheetId;
   const sheetUrl = sheetData.spreadsheetUrl;
   const teamsSheetId = sheetData.sheets[0].properties.sheetId;
-  const playersSheetId = sheetData.sheets[1].properties.sheetId;
+  const matchesSheetId = sheetData.sheets[1].properties.sheetId;
+  const playersSheetId = sheetData.sheets[2].properties.sheetId;
 
-  // 3. Prepare data for Teams
-  const teamsRows = [
-    ["Team Name", "Played", "Won", "Lost", "Net Run Rate"]
-  ];
-  teamsWithPlayers.forEach(t => {
+  const teamsRows = [['Team', 'Played', 'Won', 'Lost', 'Net Run Rate']];
+  teamsWithPlayers.forEach((t) => {
     teamsRows.push([
       t.name,
       t.matchesPlayed || 0,
       t.wins || 0,
       t.losses || 0,
-      t.netRunRate || 0
+      t.netRunRate || 0,
     ]);
   });
 
-  // Prepare data for Players
-  const playersRows = [
-    ["Player Name", "Team Name", "Role", "Matches", "Runs", "Highest Score", "Batting Avg", "Wickets", "Bowling Avg", "Economy"]
+  const matchesRows: any[][] = [
+    ['Match', 'Team A', 'Team B', 'Date', 'Time', 'Venue', 'Status', 'Team A Score', 'Team B Score', 'Result'],
   ];
-  teamsWithPlayers.forEach(t => {
+  matches.forEach((m) => {
+    const scoreA = m.score?.teamA;
+    const scoreB = m.score?.teamB;
+    const statusLabel =
+      m.status === 'completed'
+        ? 'Completed'
+        : m.status === 'live'
+          ? 'Live'
+          : m.status === 'innings_completed'
+            ? 'Innings break'
+            : 'Scheduled';
+    const result =
+      m.status !== 'completed'
+        ? ''
+        : m.winnerId === 'tie'
+          ? 'Tie'
+          : m.winnerId === m.teamAId
+            ? `${m.teamAName || 'Team A'} won`
+            : m.winnerId === m.teamBId
+              ? `${m.teamBName || 'Team B'} won`
+              : '';
+    matchesRows.push([
+      m.matchLabel,
+      m.teamAName || 'Team A',
+      m.teamBName || 'Team B',
+      m.matchDate || '',
+      m.matchTime || '',
+      m.venue || '',
+      statusLabel,
+      m.status === 'scheduled' ? '' : `${scoreA?.runs ?? 0}/${scoreA?.wickets ?? 0} (${scoreA?.overs ?? 0})`,
+      m.status === 'scheduled' ? '' : `${scoreB?.runs ?? 0}/${scoreB?.wickets ?? 0} (${scoreB?.overs ?? 0})`,
+      result,
+    ]);
+  });
+
+  const playersRows = [
+    ['Player', 'Team', 'Role', 'Matches', 'Runs', 'Highest Score', 'Batting Avg', 'Wickets', 'Bowling Avg', 'Economy'],
+  ];
+  teamsWithPlayers.forEach((t) => {
     (t.fullPlayers || []).forEach((p: any) => {
       playersRows.push([
         p.name,
@@ -75,75 +144,70 @@ export async function exportTournamentToSheets(tournamentId: string, accessToken
         p.battingAverage || 0,
         p.totalWickets || 0,
         p.bowlingAverage || 0,
-        p.economyRate || 0
+        p.economyRate || 0,
       ]);
     });
   });
 
-  // Helper macro for repeating cell formats (Header styling)
   const getHeaderFormat = (sheetId: number) => ({
     repeatCell: {
       range: { sheetId, startRowIndex: 0, endRowIndex: 1 },
       cell: {
         userEnteredFormat: {
-          backgroundColor: { red: 0.596, green: 0.823, blue: 0.172 }, // #98D22C Brand Lime
+          backgroundColor: { red: 0.96, green: 0.62, blue: 0.043 }, // #f59e0b amber brand
           textFormat: {
             bold: true,
-            foregroundColor: { red: 0.1, green: 0.1, blue: 0.1 },
-            fontSize: 12
+            foregroundColor: { red: 0.07, green: 0.08, blue: 0.11 },
+            fontSize: 12,
           },
-          horizontalAlignment: "CENTER",
-          verticalAlignment: "MIDDLE",
-        }
+          horizontalAlignment: 'CENTER',
+          verticalAlignment: 'MIDDLE',
+        },
       },
-      fields: "userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment)"
-    }
+      fields: 'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment)',
+    },
   });
 
-  // Helper for overall sheet styling (Dark Theme)
   const getBodyFormat = (sheetId: number) => ({
     repeatCell: {
       range: { sheetId, startRowIndex: 1 },
       cell: {
         userEnteredFormat: {
-          backgroundColor: { red: 0.1, green: 0.1, blue: 0.1 }, // #1a1a1a Dark Gray
+          backgroundColor: { red: 0.067, green: 0.082, blue: 0.114 },
           textFormat: {
-            foregroundColor: { red: 0.9, green: 0.9, blue: 0.9 }, // #e6e6e6 Off-white
-            fontSize: 10
+            foregroundColor: { red: 0.945, green: 0.96, blue: 0.976 },
+            fontSize: 10,
           },
-          horizontalAlignment: "CENTER",
-          verticalAlignment: "MIDDLE",
+          horizontalAlignment: 'CENTER',
+          verticalAlignment: 'MIDDLE',
           borders: {
-            top: { style: "SOLID", color: { red: 0.15, green: 0.15, blue: 0.15 } },
-            bottom: { style: "SOLID", color: { red: 0.15, green: 0.15, blue: 0.15 } },
-            left: { style: "SOLID", color: { red: 0.15, green: 0.15, blue: 0.15 } },
-            right: { style: "SOLID", color: { red: 0.15, green: 0.15, blue: 0.15 } }
-          }
-        }
+            top: { style: 'SOLID', color: { red: 0.14, green: 0.16, blue: 0.21 } },
+            bottom: { style: 'SOLID', color: { red: 0.14, green: 0.16, blue: 0.21 } },
+            left: { style: 'SOLID', color: { red: 0.14, green: 0.16, blue: 0.21 } },
+            right: { style: 'SOLID', color: { red: 0.14, green: 0.16, blue: 0.21 } },
+          },
+        },
       },
-      fields: "userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment,borders)"
-    }
+      fields: 'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment,borders)',
+    },
   });
 
-  // Prepare batch requests array
   const requests: any[] = [];
-  
-  [teamsSheetId, playersSheetId].forEach(sheetId => {
+  [teamsSheetId, matchesSheetId, playersSheetId].forEach((sheetId) => {
     requests.push(getHeaderFormat(sheetId));
     requests.push(getBodyFormat(sheetId));
     requests.push({
       autoResizeDimensions: {
         dimensions: {
           sheetId,
-          dimension: "COLUMNS",
+          dimension: 'COLUMNS',
           startIndex: 0,
-          endIndex: 12
-        }
-      }
+          endIndex: 12,
+        },
+      },
     });
   });
 
-  // 4. Write data and apply formatting
   const updateRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`, {
     method: 'POST',
     headers: {
@@ -151,39 +215,30 @@ export async function exportTournamentToSheets(tournamentId: string, accessToken
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      valueInputOption: "RAW",
+      valueInputOption: 'RAW',
       data: [
-        {
-          range: "'Teams & Matches'!A1",
-          values: teamsRows
-        },
-        {
-          range: "'Player Stats'!A1",
-          values: playersRows
-        }
-      ]
-    })
+        { range: "'Teams'!A1", values: teamsRows },
+        { range: "'Matches'!A1", values: matchesRows },
+        { range: "'Player Stats'!A1", values: playersRows },
+      ],
+    }),
   });
 
   if (!updateRes.ok) {
     throw new Error('Failed to update spreadsheet cells');
   }
 
-  // 5. Apply formatting
   const formatRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      requests
-    })
+    body: JSON.stringify({ requests }),
   });
 
   if (!formatRes.ok) {
-    console.error("Failed to apply spreadsheet formatting", await formatRes.json());
-    // Not throwing here because the data is already written
+    console.error('Failed to apply spreadsheet formatting', await formatRes.json());
   }
 
   return sheetUrl;

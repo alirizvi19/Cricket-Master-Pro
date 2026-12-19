@@ -1,13 +1,10 @@
-// src/components/NotificationBell.tsx
 import React, { useState, useRef, useEffect } from 'react';
-import { useAuth } from '@/src/lib/hooks';
-import { useNotifications, Notification } from '@/src/lib/notifications';
-import { Bell, BellOff, Check, Trash2, X, ExternalLink, Activity } from 'lucide-react';
+import { Bell, BellOff, Check, Trash2, X, ExternalLink, Radio } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useNavigate } from 'react-router-dom';
+import { useSharedNotifications, Notification } from '@/src/lib/notifications';
 
 export default function NotificationBell() {
-  const { user } = useAuth();
   const navigate = useNavigate();
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
@@ -19,16 +16,15 @@ export default function NotificationBell() {
     markAllAsRead,
     deleteNotification,
     clearAll,
-  } = useNotifications(user?.uid);
+  } = useSharedNotifications();
 
-  // Close dropdown on clicking outside
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
         setIsOpen(false);
       }
     }
-    
+
     if (isOpen) {
       document.addEventListener('mousedown', handleClickOutside);
     }
@@ -38,15 +34,12 @@ export default function NotificationBell() {
   }, [isOpen]);
 
   const handleNotificationClick = async (notification: Notification) => {
-    // Mark as read
     if (!notification.read) {
       await markAsRead(notification.id);
     }
     setIsOpen(false);
 
-    // Navigate to appropriate page
     if (notification.matchId) {
-      // If live match, go to scoring or match details
       if (notification.type === 'match_start') {
         navigate(`/scoring/${notification.matchId}`);
       } else {
@@ -63,167 +56,180 @@ export default function NotificationBell() {
 
   return (
     <div className="relative inline-block" ref={dropdownRef}>
-      {/* Bell Button Icon */}
       <button
         id="notification-bell-btn"
-        className={`p-2 rounded-xl transition-all relative ${
-          isOpen 
-            ? 'bg-brand/10 text-brand border border-brand/20' 
-            : 'text-text-dim hover:text-white bg-white/5 hover:bg-white/10 border border-transparent'
+        type="button"
+        aria-label={unreadCount > 0 ? `Notifications (${unreadCount} unread)` : 'Notifications'}
+        aria-expanded={isOpen}
+        className={`w-11 h-11 inline-flex items-center justify-center rounded-lg transition-colors relative ${
+          isOpen
+            ? 'bg-bg-surface text-text-primary border border-border-strong'
+            : 'text-text-dim hover:text-text-primary hover:bg-bg-elevated border border-transparent'
         }`}
         onClick={() => setIsOpen(!isOpen)}
-        title="Notifications"
       >
-        <Bell className="w-5 h-5" />
+        <Bell className="w-5 h-5" aria-hidden="true" />
         {unreadCount > 0 && (
-          <span className="absolute top-1 right-1 flex h-2 w-2">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-brand opacity-75"></span>
-            <span className="relative inline-flex rounded-full h-2 w-2 bg-brand"></span>
-          </span>
+          <span className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full bg-brand border-2 border-bg-secondary" />
         )}
       </button>
 
-      {/* Dropdown Panel Container */}
       <AnimatePresence>
         {isOpen && (
           <motion.div
             id="notification-dropdown"
-            initial={{ opacity: 0, y: 15, scale: 0.95 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 15, scale: 0.95 }}
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 8 }}
             transition={{ duration: 0.15, ease: 'easeOut' }}
-            className="absolute right-0 mt-3 w-80 sm:w-96 max-h-[480px] bg-bg-secondary border border-white/10 rounded-2xl shadow-2xl z-50 flex flex-col overflow-hidden max-sm:fixed max-sm:inset-x-4 max-sm:top-20 max-sm:bottom-auto max-sm:w-auto max-sm:max-w-md max-sm:mx-auto max-sm:max-h-[70vh]"
+            className="absolute right-0 mt-2 w-80 sm:w-96 max-h-[480px] bg-bg-secondary border border-border-strong rounded-xl shadow-2xl z-50 flex flex-col overflow-hidden max-sm:fixed max-sm:inset-x-4 max-sm:top-20 max-sm:w-auto max-sm:max-w-md max-sm:mx-auto max-sm:max-h-[70vh]"
+            role="dialog"
+            aria-label="Notifications"
           >
-            {/* Header */}
-            <div className="p-4 border-b border-white/5 flex items-center justify-between bg-white/[0.01]">
+            <div className="px-4 py-3 border-b border-border-main flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <span className="font-bold text-xs sm:text-sm text-white uppercase tracking-wider">Alerts Hub</span>
+                <h3 className="font-semibold text-sm text-text-primary">Notifications</h3>
                 {unreadCount > 0 && (
-                  <span className="px-1.5 py-0.5 rounded bg-brand/10 border border-brand/20 text-[9px] sm:text-[10px] font-mono font-bold text-brand">
-                    {unreadCount} NEW
+                  <span className="px-2 py-0.5 rounded-md bg-brand-muted border border-brand-border text-xs font-medium text-amber-300 tabular-nums">
+                    {unreadCount} new
                   </span>
                 )}
               </div>
-              
-              <div className="flex items-center gap-2">
+
+              <div className="flex items-center gap-1">
                 {unreadCount > 0 && (
                   <button
+                    type="button"
                     onClick={() => markAllAsRead()}
-                    className="text-[9px] sm:text-[10px] font-black uppercase tracking-widest text-brand hover:text-white transition-colors"
+                    className="min-h-[36px] px-2 text-xs font-medium text-brand hover:text-brand-hover transition-colors"
                   >
-                    Read All
+                    Mark all read
                   </button>
                 )}
                 <button
+                  type="button"
                   onClick={() => setIsOpen(false)}
-                  className="p-1.5 sm:p-1 rounded text-text-dim hover:text-white hover:bg-white/5 transition-colors bg-white/5 sm:bg-transparent"
+                  aria-label="Close notifications"
+                  className="w-9 h-9 inline-flex items-center justify-center rounded-lg text-text-dim hover:text-text-primary hover:bg-bg-surface transition-colors"
                 >
-                  <X size={14} className="sm:size-[14px]" />
+                  <X size={16} />
                 </button>
               </div>
             </div>
 
-            {/* Notifications List */}
-            <div className="flex-1 overflow-y-auto divide-y divide-white/5 max-h-[350px] custom-scrollbar">
+            <div className="flex-1 overflow-y-auto divide-y divide-border-main max-h-[350px]">
               {notifications.length === 0 ? (
-                <div className="py-12 px-4 flex flex-col items-center justify-center text-center">
-                  <div className="w-12 h-12 rounded-full bg-white/5 border border-white/5 flex items-center justify-center text-text-dim mb-3">
-                    <BellOff size={18} />
+                <div className="py-10 px-4 flex flex-col items-center justify-center text-center">
+                  <div className="w-11 h-11 rounded-full bg-bg-elevated border border-border-main flex items-center justify-center text-text-dim mb-3">
+                    <BellOff size={18} aria-hidden="true" />
                   </div>
-                  <h4 className="text-xs font-bold text-white uppercase tracking-widest mb-1">Silence is Golden</h4>
-                  <p className="text-[10px] text-text-dim max-w-[200px]">You have no active matches or alerts. Scheduled tournament alerts will appear here.</p>
+                  <h4 className="text-sm font-semibold text-text-primary mb-1">No notifications</h4>
+                  <p className="text-xs text-text-dim max-w-[220px]">
+                    Match alerts and team invitations will appear here.
+                  </p>
                 </div>
               ) : (
                 notifications.map((notification) => (
                   <div
                     key={notification.id}
-                    className={`p-4 transition-colors relative flex gap-3 group border-l-2 ${
-                      notification.read 
-                        ? 'bg-transparent border-transparent text-text-dim' 
-                        : 'bg-brand/[0.02] border-brand text-white'
+                    className={`p-3.5 transition-colors flex gap-3 ${
+                      notification.read ? 'bg-transparent' : 'bg-bg-elevated/60'
                     }`}
                   >
-                    {/* Icon container */}
-                    <div className="flex-shrink-0 mt-0.5">
-                      <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${
-                        notification.type === 'match_start' 
-                          ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/10' 
-                          : 'bg-brand/10 text-brand border border-brand/10'
-                      }`}>
+                    <div className="shrink-0 mt-0.5">
+                      <div
+                        className={`w-8 h-8 rounded-lg flex items-center justify-center border ${
+                          notification.type === 'match_start'
+                            ? 'bg-red-500/15 text-red-300 border-red-500/30'
+                            : 'bg-bg-surface text-text-secondary border-border-main'
+                        }`}
+                      >
                         {notification.type === 'match_start' ? (
-                          <Activity size={14} className="animate-pulse" />
+                          <Radio size={14} aria-hidden="true" />
                         ) : (
-                          <Bell size={14} />
+                          <Bell size={14} aria-hidden="true" />
                         )}
                       </div>
                     </div>
 
-                    {/* Content */}
-                    <div className="flex-1 min-w-0 pr-4 sm:pr-4 pr-12">
+                    <div className="flex-1 min-w-0">
                       <button
+                        type="button"
                         onClick={() => handleNotificationClick(notification)}
-                        className="text-left block w-full outline-none focus:underline"
+                        className="text-left block w-full"
                       >
-                        <h4 className={`text-[11px] font-black uppercase tracking-wider mb-0.5 flex items-center gap-1 leading-none ${
-                          notification.read ? 'text-text-dim' : 'text-white'
-                        }`}>
-                          {notification.title}
-                          {!notification.read && <span className="inline-block w-1.5 h-1.5 rounded-full bg-brand"></span>}
+                        <h4
+                          className={`text-sm font-semibold mb-0.5 flex items-center gap-1.5 ${
+                            notification.read ? 'text-text-secondary' : 'text-text-primary'
+                          }`}
+                        >
+                          <span className="truncate">{notification.title}</span>
+                          {!notification.read && (
+                            <span className="shrink-0 w-2 h-2 rounded-full bg-brand" aria-label="Unread" />
+                          )}
                         </h4>
-                        <p className={`text-xs leading-relaxed mb-1 ${
-                          notification.read ? 'text-text-dim' : 'text-slate-300'
-                        }`}>
+                        <p className="text-xs text-text-dim leading-relaxed mb-1.5">
                           {notification.message}
                         </p>
                       </button>
-                      
-                      <div className="flex items-center gap-2 text-[9px] font-mono text-text-dim">
-                        <span>{new Date(notification.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-                        <span>•</span>
-                        <button 
-                          onClick={() => handleNotificationClick(notification)} 
-                          className="hover:text-brand flex items-center gap-0.5 transition-colors"
-                        >
-                          Scoring <ExternalLink size={8} />
-                        </button>
-                      </div>
-                    </div>
 
-                    {/* Actions Panel overlay on hover OR visible by default on mobile devices */}
-                    <div className="absolute top-4 right-4 flex items-center gap-1.5 sm:opacity-0 group-hover:opacity-100 opacity-100 transition-opacity">
-                      {!notification.read && (
-                        <button
-                          onClick={() => markAsRead(notification.id)}
-                          className="p-1.5 rounded-lg bg-white/5 hover:bg-brand hover:text-black text-text-dim transition-all border border-white/5"
-                          title="Mark read"
-                        >
-                          <Check size={11} />
-                        </button>
-                      )}
-                      <button
-                        onClick={() => deleteNotification(notification.id)}
-                        className="p-1.5 rounded-lg bg-white/5 hover:bg-red-500 hover:text-white text-text-dim transition-all border border-white/5"
-                        title="Delete"
-                      >
-                        <Trash2 size={11} />
-                      </button>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs text-text-dim tabular-nums">
+                          <span>
+                            {new Date(notification.createdAt).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleNotificationClick(notification)}
+                            className="hover:text-brand inline-flex items-center gap-1 transition-colors"
+                          >
+                            Open <ExternalLink size={11} aria-hidden="true" />
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-1">
+                          {!notification.read && (
+                            <button
+                              type="button"
+                              onClick={() => markAsRead(notification.id)}
+                              aria-label="Mark as read"
+                              className="w-8 h-8 inline-flex items-center justify-center rounded-md bg-bg-surface hover:bg-brand hover:text-black text-text-dim transition-colors"
+                              title="Mark as read"
+                            >
+                              <Check size={14} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => deleteNotification(notification.id)}
+                            aria-label="Delete notification"
+                            className="w-8 h-8 inline-flex items-center justify-center rounded-md bg-bg-surface hover:bg-red-500/20 hover:text-red-300 text-text-dim transition-colors"
+                            title="Delete"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   </div>
                 ))
               )}
             </div>
 
-            {/* Footer containing quick actions */}
             {notifications.length > 0 && (
-              <div className="p-3 bg-white/[0.01] border-t border-white/5 flex items-center justify-between text-[10px]">
+              <div className="px-4 py-2.5 border-t border-border-main flex items-center justify-between text-xs">
                 <button
+                  type="button"
                   onClick={() => clearAll()}
-                  className="text-text-dim hover:text-red-400 font-bold uppercase tracking-widest flex items-center gap-1 transition-colors"
+                  className="min-h-[36px] text-text-dim hover:text-red-300 font-medium inline-flex items-center gap-1.5 transition-colors"
                 >
-                  <Trash2 size={11} /> Clear All
+                  <Trash2 size={13} aria-hidden="true" /> Clear all
                 </button>
-                <span className="text-text-dim font-mono">
-                  {notifications.length} alerts total
+                <span className="text-text-dim tabular-nums">
+                  {notifications.length} total
                 </span>
               </div>
             )}

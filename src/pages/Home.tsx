@@ -1,98 +1,109 @@
-// src/pages/Home.tsx
-import { Link } from 'react-router-dom';
-import { Trophy, Users, Play, Calendar, Star } from 'lucide-react';
-import { motion } from 'motion/react';
 import React from 'react';
+import { Link } from 'react-router-dom';
+import { Trophy, Users, Play, Calendar, ArrowRight } from 'lucide-react';
+import { motion } from 'motion/react';
+
+import { useAuth } from '@/src/lib/hooks';
 
 export default function Home() {
+  const { user } = useAuth();
+
   return (
-    <div className="w-full space-y-16 px-4 sm:px-6 md:px-8 pt-12 md:pt-24 pb-8 md:pb-12 text-center md:text-left">
-      {/* Hero Section */}
-      <section className="relative py-12 md:py-20 px-2 sm:px-6 md:px-8 overflow-hidden">
-        <div className="relative z-10 space-y-6 md:space-y-8 flex flex-col items-center md:items-start text-center md:text-left">
-          <motion.div
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            className="inline-flex flex-wrap items-center justify-center md:justify-start gap-2 px-3 py-1.5 bg-white/5 rounded-full border border-white/10 text-[9px] sm:text-[10px] font-mono uppercase tracking-widest text-brand shadow-lg"
-          >
-            <Star size={12} className="fill-current shrink-0" />
-            <span className="truncate leading-none pt-0.5">Real-time Cricket Ecosystem</span>
-          </motion.div>
-          
-          <motion.h1
-            initial={{ opacity: 0, x: -50 }}
-            animate={{ opacity: 1, x: 0 }}
-            className="text-4xl sm:text-5xl md:text-7xl lg:text-9xl font-black uppercase leading-[1.05] tracking-tighter text-white"
-          >
-            Play <br className="hidden md:block" /> Like a <br className="hidden md:block" /> <span className="text-brand underline decoration-4 underline-offset-8">Pro.</span>
-          </motion.h1>
+    <div className="max-w-7xl mx-auto px-4 md:px-6 pt-10 md:pt-16 pb-12 space-y-12 md:space-y-16">
+      {/* Hero */}
+      <section className="space-y-6 max-w-3xl">
+        <motion.div
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.25 }}
+          className="space-y-4"
+        >
+          <p className="text-sm font-medium text-brand">CricMaster Pro</p>
+          <h1 className="text-2xl md:text-[32px] font-bold tracking-tight text-text-primary leading-tight">
+            Manage cricket tournaments and live scores with clarity.
+          </h1>
+          <p className="text-sm md:text-base text-text-secondary max-w-xl leading-relaxed">
+            Run ball-by-ball scoring, track standings and player stats, and keep teams and viewers updated in real time.
+          </p>
+        </motion.div>
 
-          <motion.p
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ delay: 0.5 }}
-            className="max-w-md text-xs sm:text-sm md:text-lg text-text-dim font-medium px-4 md:px-0 leading-relaxed"
+        <div className="flex flex-col sm:flex-row gap-3 pt-2">
+          <Link
+            to="/tournaments"
+            className="min-h-[44px] px-6 bg-brand hover:bg-brand-hover text-black rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
           >
-            The comprehensive platform for tournament management, live scoring, and career-tracking player statistics.
-          </motion.p>
-
-          <div className="flex flex-col sm:flex-row flex-wrap gap-4 pt-4 w-full sm:w-auto px-4 sm:px-0">
-            <Link to="/tournaments" className="w-full sm:w-auto justify-center bg-brand text-black px-8 py-3.5 sm:py-4 rounded-xl font-bold uppercase tracking-widest text-[10px] sm:text-xs flex items-center gap-2 hover:scale-105 transition-transform shadow-[0_10px_25px_-5px_rgba(152,210,44,0.3)]">
-              Explore Tournaments <Trophy size={16} className="sm:w-[18px] sm:h-[18px]" />
+            Browse tournaments
+            <ArrowRight size={16} aria-hidden="true" />
+          </Link>
+          {user ? (
+            <Link
+              to="/dashboard"
+              className="min-h-[44px] px-6 bg-bg-secondary hover:bg-bg-elevated border border-border-strong text-text-primary rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              Go to dashboard
             </Link>
-            <Link to="/login" className="w-full sm:w-auto justify-center bg-white/5 border border-white/10 text-white px-8 py-4 rounded-xl font-bold uppercase tracking-widest text-[10px] sm:text-xs hover:bg-white/10 transition-all">
-              Join the League
+          ) : (
+            <Link
+              to="/login"
+              className="min-h-[44px] px-6 bg-bg-secondary hover:bg-bg-elevated border border-border-strong text-text-primary rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              Sign in
             </Link>
-          </div>
-        </div>
-
-        {/* Decorative Grid */}
-        <div className="absolute top-0 right-0 w-1/2 h-full -z-0 opacity-5 pointer-events-none hidden lg:block">
-          <div className="grid grid-cols-4 h-full border-l border-white/10">
-            {[...Array(4)].map((_, i) => (
-              <div key={i} className="border-r border-white/10 relative">
-                <div className="absolute inset-0 flex items-center justify-center text-[10vw] font-black italic opacity-20 select-none text-white">
-                  CRIC
-                </div>
-              </div>
-            ))}
-          </div>
+          )}
         </div>
       </section>
 
-      {/* Feature Cards */}
-      <section className="grid md:grid-cols-3 gap-8 px-4 sm:px-6 md:px-8 pb-8 md:pb-12">
-        <FeatureCard 
-          icon={<Play />}
-          title="Live Scoring"
-          desc="Professional level ball-by-ball scoring system with real-time updates."
+      {/* Feature highlights */}
+      <section className="grid md:grid-cols-3 gap-4 md:gap-6">
+        <FeatureCard
+          icon={<Play size={20} aria-hidden="true" />}
+          title="Live scoring"
+          desc="Score ball by ball with extras, indoor net runs, undo, and live updates for viewers."
         />
-        <FeatureCard 
-          icon={<Users />}
-          title="Team Management"
-          desc="Create teams, add players, and manage your squad performance."
+        <FeatureCard
+          icon={<Users size={20} aria-hidden="true" />}
+          title="Team management"
+          desc="Create teams, invite players, review join requests, and keep match lineups organized."
         />
-        <FeatureCard 
-          icon={<Calendar />}
-          title="Tournaments"
-          desc="Organize league matches, knockouts, and keep track of points tables."
+        <FeatureCard
+          icon={<Calendar size={20} aria-hidden="true" />}
+          title="Tournaments and standings"
+          desc="Schedule matches, track standings with net run rate, and view player stats and awards."
         />
+      </section>
+
+      {/* Secondary CTA strip */}
+      <section className="bg-bg-secondary border border-border-main rounded-xl p-5 sm:p-6 md:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-lg bg-bg-surface border border-border-main flex items-center justify-center text-text-secondary shrink-0">
+            <Trophy size={20} aria-hidden="true" />
+          </div>
+          <div>
+            <h2 className="text-lg md:text-xl font-semibold text-text-primary">Following a match?</h2>
+            <p className="text-sm text-text-dim mt-0.5">
+              Open any tournament to view live scores, standings, match schedules, and player stats without signing in.
+            </p>
+          </div>
+        </div>
+        <Link
+          to="/tournaments"
+          className="min-h-[44px] px-5 shrink-0 bg-bg-surface hover:bg-border-strong border border-border-main text-text-primary rounded-lg text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors"
+        >
+          View tournaments
+        </Link>
       </section>
     </div>
   );
 }
 
-function FeatureCard({ icon, title, desc }: { icon: React.ReactNode, title: string, desc: string }) {
+function FeatureCard({ icon, title, desc }: { icon: React.ReactNode; title: string; desc: string }) {
   return (
-    <motion.div
-      whileHover={{ y: -5 }}
-      className="p-6 sm:p-8 bg-bg-secondary border border-white/5 rounded-2xl hover:border-brand/40 transition-all group"
-    >
-      <div className="w-12 h-12 bg-white/5 flex items-center justify-center rounded-xl mb-6 group-hover:bg-brand group-hover:text-black transition-colors">
+    <div className="p-5 sm:p-6 bg-bg-secondary border border-border-main rounded-xl flex flex-col gap-3">
+      <div className="w-10 h-10 bg-bg-surface border border-border-main text-text-secondary flex items-center justify-center rounded-lg">
         {icon}
       </div>
-      <h3 className="text-xl font-bold uppercase mb-2 tracking-tight text-white">{title}</h3>
-      <p className="text-text-dim text-sm leading-relaxed">{desc}</p>
-    </motion.div>
+      <h3 className="text-base font-semibold text-text-primary">{title}</h3>
+      <p className="text-sm text-text-dim leading-relaxed">{desc}</p>
+    </div>
   );
 }

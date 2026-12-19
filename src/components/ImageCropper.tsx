@@ -2,6 +2,8 @@ import React, { useState, useCallback } from 'react';
 import Cropper from 'react-easy-crop';
 import { X, Check } from 'lucide-react';
 
+export { compressAndResizeFile } from '../lib/imageUtils';
+
 interface ImageCropperProps {
   imageSrc: string;
   onCropCompleteAction: (croppedImage: string) => void;
@@ -9,87 +11,12 @@ interface ImageCropperProps {
   aspectRatio?: number;
 }
 
-export async function compressAndResizeFile(
-  file: File,
-  maxDimension: number = 1000,
-  quality: number = 0.85
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (!file) {
-      reject(new Error("No file provided"));
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const dataUrl = e.target?.result as string;
-      const img = new Image();
-      img.onload = () => {
-        let width = img.width;
-        let height = img.height;
-
-        if (width > maxDimension || height > maxDimension) {
-          if (width > height) {
-            if (width > maxDimension) {
-              height = Math.round(height * (maxDimension / width));
-              width = maxDimension;
-            }
-          } else {
-            if (height > maxDimension) {
-              width = Math.round(width * (maxDimension / height));
-              height = maxDimension;
-            }
-          }
-        }
-
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          resolve(dataUrl);
-          return;
-        }
-
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = "high";
-        ctx.drawImage(img, 0, 0, width, height);
-
-        try {
-          const compressedDataUrl = canvas.toDataURL("image/webp", quality);
-          resolve(compressedDataUrl);
-        } catch (err) {
-          try {
-            const compressedDataUrl = canvas.toDataURL("image/jpeg", quality);
-            resolve(compressedDataUrl);
-          } catch (innerErr) {
-            resolve(dataUrl);
-          }
-        }
-      };
-
-      img.onerror = (err) => {
-        reject(err);
-      };
-
-      img.src = dataUrl;
-    };
-
-    reader.onerror = (err) => {
-      reject(err);
-    };
-
-    reader.readAsDataURL(file);
-  });
-}
-
 const createImage = (url: string): Promise<HTMLImageElement> =>
   new Promise((resolve, reject) => {
     const image = new Image();
     image.addEventListener('load', () => resolve(image));
     image.addEventListener('error', (error) => reject(error));
-    image.setAttribute('crossOrigin', 'anonymous'); 
+    image.setAttribute('crossOrigin', 'anonymous');
     image.src = url;
   });
 
@@ -137,10 +64,9 @@ export async function getCroppedImg(
     Math.round(0 - safeArea / 2 + image.height / 2 - pixelCrop.y)
   );
 
-  // Resize if too large
   const MAX_WIDTH = 400;
   const MAX_HEIGHT = 400;
-  
+
   if (canvas.width > MAX_WIDTH || canvas.height > MAX_HEIGHT) {
     const resizeCanvas = document.createElement('canvas');
     const resizeCtx = resizeCanvas.getContext('2d');
@@ -171,27 +97,28 @@ export async function getCroppedImg(
 export default function ImageCropper({ imageSrc, onCropCompleteAction, onCancel, aspectRatio = 1 }: ImageCropperProps) {
   const [crop, setCrop] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
-  const [croppedAreaPixels, setCroppedAreaPixels] = useState(null);
+  const [croppedAreaPixels, setCroppedAreaPixels] = useState<{ width: number; height: number; x: number; y: number } | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  const onCropComplete = useCallback((croppedArea: any, croppedAreaPixels: any) => {
-    setCroppedAreaPixels(croppedAreaPixels);
+  const onCropComplete = useCallback((_croppedArea: any, areaPixels: { width: number; height: number; x: number; y: number }) => {
+    setCroppedAreaPixels(areaPixels);
   }, []);
 
   const handleApply = async () => {
     try {
+      setError(null);
       if (croppedAreaPixels) {
         const croppedImage = await getCroppedImg(imageSrc, croppedAreaPixels);
         onCropCompleteAction(croppedImage);
       }
     } catch (e) {
       console.error(e);
-      alert('Failed to crop image');
-      onCancel();
+      setError('Could not crop this image. Please try another file.');
     }
   };
 
   return (
-    <div className="fixed inset-0 z-[999] flex flex-col bg-black">
+    <div className="fixed inset-0 z-[999] flex flex-col bg-black" role="dialog" aria-modal="true" aria-label="Crop image">
       <div className="relative flex-1 bg-black">
         <Cropper
           image={imageSrc}
@@ -203,32 +130,39 @@ export default function ImageCropper({ imageSrc, onCropCompleteAction, onCancel,
           onZoomChange={setZoom}
         />
       </div>
-      <div className="bg-[#111111] p-6 space-y-6 shrink-0 safe-area-pb">
-        <div className="flex flex-col gap-2">
-          <label className="text-white text-xs font-bold uppercase tracking-widest text-center">Zoom</label>
+      <div className="bg-bg-secondary border-t border-border-main p-4 sm:p-6 pb-safe space-y-4 shrink-0">
+        {error && (
+          <p className="text-sm text-red-400 text-center" role="alert">{error}</p>
+        )}
+        <div className="flex flex-col gap-2 max-w-md mx-auto">
+          <label htmlFor="crop-zoom" className="text-text-secondary text-xs font-medium text-center">
+            Zoom
+          </label>
           <input
+            id="crop-zoom"
             type="range"
             value={zoom}
             min={1}
             max={3}
             step={0.1}
-            aria-labelledby="Zoom"
             onChange={(e) => setZoom(Number(e.target.value))}
-            className="w-full accent-brand"
+            className="w-full accent-brand h-11 cursor-pointer"
           />
         </div>
-        <div className="flex justify-between items-center max-w-md mx-auto w-full gap-4">
-          <button 
+        <div className="flex justify-between items-center max-w-md mx-auto w-full gap-3">
+          <button
+            type="button"
             onClick={onCancel}
-            className="flex-1 bg-white/10 hover:bg-white/20 text-white px-6 py-4 rounded-2xl font-bold transition-all flex justify-center items-center gap-2"
+            className="flex-1 min-h-[44px] bg-bg-surface hover:bg-border-strong text-text-primary px-4 py-2.5 rounded-lg text-sm font-semibold transition-colors flex justify-center items-center gap-2 border border-border-main"
           >
-            <X size={20} /> Cancel
+            <X size={18} /> Cancel
           </button>
-          <button 
+          <button
+            type="button"
             onClick={handleApply}
-            className="flex-1 bg-brand hover:bg-white text-black px-6 py-4 rounded-2xl font-bold transition-all flex justify-center items-center gap-2"
+            className="flex-1 min-h-[44px] bg-brand hover:bg-brand-hover text-black px-4 py-2.5 rounded-lg text-sm font-semibold transition-colors flex justify-center items-center gap-2"
           >
-            <Check size={20} /> Crop & Save
+            <Check size={18} /> Crop & Save
           </button>
         </div>
       </div>

@@ -2,94 +2,113 @@ import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import { doc, getDoc, collection, getDocs, query, where } from "firebase/firestore";
 import { db } from "./firebase";
+import { sortAndNumberMatches } from "./matchOrder";
+
+async function fetchPlayersByTeamIds(teamIds: string[]): Promise<Map<string, any[]>> {
+  const map = new Map<string, any[]>();
+  if (teamIds.length === 0) return map;
+
+  const chunks: string[][] = [];
+  for (let i = 0; i < teamIds.length; i += 10) {
+    chunks.push(teamIds.slice(i, i + 10));
+  }
+
+  const snaps = await Promise.all(
+    chunks.map((chunk) =>
+      getDocs(query(collection(db, "players"), where("teamId", "in", chunk)))
+    )
+  );
+
+  snaps.forEach((snap) => {
+    snap.docs.forEach((p) => {
+      const data = { id: p.id, ...(p.data() as any) };
+      const list = map.get(data.teamId) || [];
+      list.push(data);
+      map.set(data.teamId, list);
+    });
+  });
+
+  return map;
+}
 
 export async function exportTournamentToPDF(tournamentId: string) {
-  // 1. Fetch data
-  const tournamentDoc = await getDoc(doc(db, "tournaments", tournamentId));
+  // Fetch independent top-level documents in parallel
+  const [tournamentDoc, teamsSnap, matchesSnap] = await Promise.all([
+    getDoc(doc(db, "tournaments", tournamentId)),
+    getDocs(query(collection(db, "teams"), where("tournamentId", "==", tournamentId))),
+    getDocs(query(collection(db, "matches"), where("tournamentId", "==", tournamentId))),
+  ]);
+
   if (!tournamentDoc.exists()) throw new Error("Tournament not found");
   const tournament = tournamentDoc.data();
 
-  const teamsSnap = await getDocs(
-    query(collection(db, "teams"), where("tournamentId", "==", tournamentId)),
-  );
   const teams = teamsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+  const rawMatches = matchesSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+  const matches = sortAndNumberMatches(rawMatches);
 
-  const matchesSnap = await getDocs(
-    query(collection(db, "matches"), where("tournamentId", "==", tournamentId)),
-  );
-  const matches = matchesSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+  // Fetch all players via chunked parallel queries instead of N+1 per team
+  const playersByTeam = await fetchPlayersByTeamIds(teams.map((t) => t.id));
 
-  const teamsWithPlayers = await Promise.all(
-    teams.map(async (t) => {
-      const playersSnap = await getDocs(
-        query(collection(db, "players"), where("teamId", "==", t.id)),
-      );
-      t.fullPlayers = playersSnap.docs.map((p) => ({
-        id: p.id,
-        ...(p.data() as any),
-      }));
+  const teamsWithPlayers = teams.map((t) => {
+    t.fullPlayers = playersByTeam.get(t.id) || [];
 
-      // Calculate standings for this team
-      const teamMatches = matches.filter(
-        (m) =>
-          m.status === "completed" &&
-          (m.teamAId === t.id || m.teamBId === t.id),
-      );
-      const won = teamMatches.filter((m) => m.winnerId === t.id).length;
-      const lost = teamMatches.filter(
-        (m) => m.winnerId && m.winnerId !== t.id && m.winnerId !== "tie",
-      ).length;
-      const tied = teamMatches.filter((m) => m.winnerId === "tie").length;
+    const teamMatches = matches.filter(
+      (m) =>
+        m.status === "completed" &&
+        (m.teamAId === t.id || m.teamBId === t.id)
+    );
+    const won = teamMatches.filter((m) => m.winnerId === t.id).length;
+    const lost = teamMatches.filter(
+      (m) => m.winnerId && m.winnerId !== t.id && m.winnerId !== "tie"
+    ).length;
+    const tied = teamMatches.filter((m) => m.winnerId === "tie").length;
 
-      let totalRunsScored = 0;
-      let totalOversFaced = 0;
-      let totalRunsConceded = 0;
-      let totalOversBowled = 0;
+    let totalRunsScored = 0;
+    let totalOversFaced = 0;
+    let totalRunsConceded = 0;
+    let totalOversBowled = 0;
 
-      teamMatches.forEach((m) => {
-        const isTeamA = m.teamAId === t.id;
-        const ownScore = isTeamA ? m.score.teamA : m.score.teamB;
-        const oppScore = isTeamA ? m.score.teamB : m.score.teamA;
-        const maxOvers = m.maxOvers || 20;
+    teamMatches.forEach((m) => {
+      const isTeamA = m.teamAId === t.id;
+      const ownScore = isTeamA ? m.score.teamA : m.score.teamB;
+      const oppScore = isTeamA ? m.score.teamB : m.score.teamA;
+      const maxOvers = m.maxOvers || 20;
 
-        totalRunsScored += ownScore?.runs || 0;
-        totalRunsConceded += oppScore?.runs || 0;
+      totalRunsScored += ownScore?.runs || 0;
+      totalRunsConceded += oppScore?.runs || 0;
 
-        if (ownScore?.wickets >= 10) {
-          totalOversFaced += maxOvers;
-        } else {
-          totalOversFaced +=
-            Math.floor(ownScore?.overs || 0) + (((ownScore?.overs || 0) % 1) * 10) / 6;
-        }
+      if (ownScore?.wickets >= 10) {
+        totalOversFaced += maxOvers;
+      } else {
+        totalOversFaced +=
+          Math.floor(ownScore?.overs || 0) + (((ownScore?.overs || 0) % 1) * 10) / 6;
+      }
 
-        if (oppScore?.wickets >= 10) {
-          totalOversBowled += maxOvers;
-        } else {
-          totalOversBowled +=
-            Math.floor(oppScore?.overs || 0) + (((oppScore?.overs || 0) % 1) * 10) / 6;
-        }
-      });
+      if (oppScore?.wickets >= 10) {
+        totalOversBowled += maxOvers;
+      } else {
+        totalOversBowled +=
+          Math.floor(oppScore?.overs || 0) + (((oppScore?.overs || 0) % 1) * 10) / 6;
+      }
+    });
 
-      const nrrValue =
-        totalOversFaced > 0 && totalOversBowled > 0
-          ? totalRunsScored / totalOversFaced -
-            totalRunsConceded / totalOversBowled
-          : 0;
+    const nrrValue =
+      totalOversFaced > 0 && totalOversBowled > 0
+        ? totalRunsScored / totalOversFaced - totalRunsConceded / totalOversBowled
+        : 0;
 
-      t.standings = {
-        played: teamMatches.length,
-        won,
-        lost,
-        tied,
-        points: won * 2 + tied * 1,
-        nrr: nrrValue,
-      };
+    t.standings = {
+      played: teamMatches.length,
+      won,
+      lost,
+      tied,
+      points: won * 2 + tied * 1,
+      nrr: nrrValue,
+    };
 
-      return t;
-    }),
-  );
+    return t;
+  });
 
-  // 2. Setup PDF document
   const docPdf = new jsPDF({
     orientation: "portrait",
     unit: "mm",
@@ -97,26 +116,25 @@ export async function exportTournamentToPDF(tournamentId: string) {
 
   const pageWidth = docPdf.internal.pageSize.getWidth();
 
-  // Draw Header
-  docPdf.setFillColor(152, 210, 44); // Brand lime color
+  // Header
+  docPdf.setFillColor(245, 158, 11); // Amber-500 brand color
   docPdf.rect(0, 0, pageWidth, 40, "F");
 
-  docPdf.setTextColor(255, 255, 255);
-  docPdf.setFontSize(24);
+  docPdf.setTextColor(17, 21, 29);
+  docPdf.setFontSize(22);
   docPdf.setFont("helvetica", "bold");
-  docPdf.text("TOURNAMENT SCORECARD", pageWidth / 2, 20, { align: "center" });
+  docPdf.text("Tournament Scorecard", pageWidth / 2, 19, { align: "center" });
 
   docPdf.setFontSize(12);
   docPdf.setFont("helvetica", "normal");
-  docPdf.text(`Event: ${tournament.name}`, pageWidth / 2, 30, { align: "center" });
+  docPdf.text(String(tournament.name || ""), pageWidth / 2, 29, { align: "center" });
 
   let yOffset = 50;
 
-  // 3. Teams & Matches summary table
   docPdf.setTextColor(0, 0, 0);
-  docPdf.setFontSize(16);
+  docPdf.setFontSize(15);
   docPdf.setFont("helvetica", "bold");
-  docPdf.text("Team Standings", 14, yOffset);
+  docPdf.text("Standings", 14, yOffset);
   yOffset += 5;
 
   teamsWithPlayers.sort((a, b) => {
@@ -126,16 +144,14 @@ export async function exportTournamentToPDF(tournamentId: string) {
     return b.standings.nrr - a.standings.nrr;
   });
 
-  const teamHeaders = [
-    ["Team Name", "Played", "Won", "Lost", "Points", "Net Run Rate"],
-  ];
+  const teamHeaders = [["Team", "Played", "Won", "Lost", "Points", "Net Run Rate"]];
   const teamData = teamsWithPlayers.map((t) => [
     t.name,
     t.standings.played || 0,
     t.standings.won || 0,
     t.standings.lost || 0,
     t.standings.points || 0,
-    t.standings.nrr.toFixed(3) || 0,
+    t.standings.nrr.toFixed(3),
   ]);
 
   autoTable(docPdf, {
@@ -143,25 +159,19 @@ export async function exportTournamentToPDF(tournamentId: string) {
     head: teamHeaders,
     body: teamData,
     theme: "striped",
-    headStyles: { fillColor: [40, 40, 40], textColor: [255, 255, 255] },
-    alternateRowStyles: { fillColor: [240, 240, 240] },
+    headStyles: { fillColor: [22, 27, 38], textColor: [255, 255, 255] },
+    alternateRowStyles: { fillColor: [241, 245, 249] },
     margin: { top: 10, right: 14, bottom: 10, left: 14 },
-    didDrawPage: (data) => {
-      // Add footer logic if needed
-    },
   });
 
   yOffset = (docPdf as any).lastAutoTable.finalY + 15;
 
-  // 4. Player Stats table
-  docPdf.setFontSize(16);
+  docPdf.setFontSize(15);
   docPdf.setFont("helvetica", "bold");
   docPdf.text("Player Statistics", 14, yOffset);
   yOffset += 5;
 
-  const playerHeaders = [
-    ["Player Name", "Team", "Runs", "Avg", "Wickets", "Econ"],
-  ];
+  const playerHeaders = [["Player", "Team", "Runs", "Avg", "Wickets", "Econ"]];
   const playerData: any[] = [];
 
   teamsWithPlayers.forEach((t) => {
@@ -182,11 +192,60 @@ export async function exportTournamentToPDF(tournamentId: string) {
     head: playerHeaders,
     body: playerData,
     theme: "striped",
-    headStyles: { fillColor: [152, 210, 44], textColor: [0, 0, 0] },
-    alternateRowStyles: { fillColor: [240, 240, 240] },
+    headStyles: { fillColor: [245, 158, 11], textColor: [17, 21, 29] },
+    alternateRowStyles: { fillColor: [241, 245, 249] },
     margin: { top: 10, right: 14, bottom: 10, left: 14 },
   });
 
-  // 5. Save the PDF
-  docPdf.save(`Scorecard_${tournament.name.replace(/\s+/g, "_")}.pdf`);
+  yOffset = (docPdf as any).lastAutoTable.finalY + 15;
+
+  if (matches.length > 0) {
+    if (yOffset > docPdf.internal.pageSize.getHeight() - 40) {
+      docPdf.addPage();
+      yOffset = 20;
+    }
+
+    docPdf.setFontSize(15);
+    docPdf.setFont("helvetica", "bold");
+    docPdf.text("Matches", 14, yOffset);
+    yOffset += 5;
+
+    const matchHeaders = [["Match", "Teams", "Date", "Status", "Score"]];
+    const matchData = matches.map((m) => {
+      const scoreA = m.score?.teamA;
+      const scoreB = m.score?.teamB;
+      const scoreText =
+        m.status === "scheduled"
+          ? "—"
+          : `${scoreA?.runs ?? 0}/${scoreA?.wickets ?? 0} (${scoreA?.overs ?? 0}) vs ${scoreB?.runs ?? 0}/${scoreB?.wickets ?? 0} (${scoreB?.overs ?? 0})`;
+      const statusLabel =
+        m.status === "completed"
+          ? "Completed"
+          : m.status === "live"
+            ? "Live"
+            : m.status === "innings_completed"
+              ? "Innings break"
+              : "Scheduled";
+      const dateLabel = [m.matchDate || "", m.matchTime || ""].filter(Boolean).join(" ") || "Date not set";
+      return [
+        m.matchLabel,
+        `${m.teamAName || "Team A"} vs ${m.teamBName || "Team B"}`,
+        dateLabel,
+        statusLabel,
+        scoreText,
+      ];
+    });
+
+    autoTable(docPdf, {
+      startY: yOffset,
+      head: matchHeaders,
+      body: matchData,
+      theme: "striped",
+      headStyles: { fillColor: [22, 27, 38], textColor: [255, 255, 255] },
+      alternateRowStyles: { fillColor: [241, 245, 249] },
+      margin: { top: 10, right: 14, bottom: 10, left: 14 },
+    });
+  }
+
+  docPdf.save(`Scorecard_${String(tournament.name || "tournament").replace(/\s+/g, "_")}.pdf`);
 }

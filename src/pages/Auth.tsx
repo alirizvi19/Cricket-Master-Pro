@@ -1,11 +1,15 @@
-// src/pages/Auth.tsx
 import { auth, db } from '@/src/lib/firebase';
-import { GoogleAuthProvider, signInWithPopup, createUserWithEmailAndPassword, signInWithEmailAndPassword } from 'firebase/auth';
+import {
+  GoogleAuthProvider,
+  signInWithPopup,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+} from 'firebase/auth';
 import { doc, setDoc, getDoc } from 'firebase/firestore';
 import React, { useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { motion } from 'motion/react';
-import { LogIn, UserPlus, Mail, Lock, AlertCircle } from 'lucide-react';
+import { LogIn, UserPlus, Mail, Lock, AlertCircle, User } from 'lucide-react';
 
 export default function Auth() {
   const [isLogin, setIsLogin] = useState(true);
@@ -16,16 +20,16 @@ export default function Auth() {
   const [loading, setLoading] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
-  const from = location.state?.from?.pathname || "/dashboard";
-  const search = location.state?.from?.search || "";
+  const from = location.state?.from?.pathname || '/dashboard';
+  const search = location.state?.from?.search || '';
 
   const handleGoogleSignIn = async () => {
+    setError('');
     try {
       const provider = new GoogleAuthProvider();
       const result = await signInWithPopup(auth, provider);
       const user = result.user;
-      
-      // Check if profile exists
+
       const userDoc = await getDoc(doc(db, 'users', user.uid));
       if (!userDoc.exists()) {
         await setDoc(doc(db, 'users', user.uid), {
@@ -38,9 +42,7 @@ export default function Auth() {
       }
       navigate(from + search, { replace: true });
     } catch (err: any) {
-      if (err.code === 'auth/popup-closed-by-user') {
-        return; // Ignore popup closed error
-      }
+      if (err.code === 'auth/popup-closed-by-user') return;
       setError(err.message);
     }
   };
@@ -49,7 +51,7 @@ export default function Auth() {
     e.preventDefault();
     setLoading(true);
     setError('');
-    
+
     try {
       if (isLogin) {
         await signInWithEmailAndPassword(auth, email, password);
@@ -67,13 +69,13 @@ export default function Auth() {
     } catch (err: any) {
       console.error(err);
       if (err.code === 'auth/invalid-credential' || String(err.message).includes('invalid-credential')) {
-        setError('Invalid credentials. If you are a new user, please click "Sign Up" below to create an account. If you previously used Google to sign in, please click "Continue with Google".');
+        setError('Invalid email or password. If you signed up with Google before, use "Continue with Google".');
       } else if (err.code === 'auth/user-not-found') {
         setError('No account found with this email. Please sign up.');
       } else if (err.code === 'auth/wrong-password') {
         setError('Incorrect password. Please try again.');
       } else {
-        setError(err.message.replace('Firebase: ', ''));
+        setError(String(err.message || 'Authentication failed').replace('Firebase: ', ''));
       }
     } finally {
       setLoading(false);
@@ -81,68 +83,84 @@ export default function Auth() {
   };
 
   return (
-    <div className="max-w-md mx-auto py-12 px-6">
+    <div className="max-w-md mx-auto py-8 md:py-12 px-4">
       <motion.div
-        initial={{ opacity: 0, scale: 0.95 }}
-        animate={{ opacity: 1, scale: 1 }}
-        className="bg-bg-secondary border border-white/5 rounded-3xl p-6 sm:p-8 shadow-2xl shadow-black/40"
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.2 }}
+        className="bg-bg-secondary border border-border-main rounded-xl p-6 sm:p-8"
       >
-        <div className="text-center mb-8">
-          <h2 className="text-3xl font-black uppercase tracking-tighter text-white italic">
-            {isLogin ? 'Welcome Back' : 'Join the League'}
-          </h2>
-          <p className="text-sm text-text-dim mt-2">Access your professional cricket dashboard</p>
+        <div className="text-center mb-6">
+          <h1 className="text-2xl md:text-[32px] font-bold tracking-tight text-text-primary">
+            {isLogin ? 'Sign in' : 'Create account'}
+          </h1>
+          <p className="text-sm text-text-dim mt-1">
+            {isLogin ? 'Sign in to manage tournaments and score matches.' : 'Create your CricMaster Pro account.'}
+          </p>
         </div>
 
         {error && (
-          <div className="mb-6 p-4 bg-red-500/10 text-red-500 rounded-xl flex items-center gap-2 text-sm border border-red-500/20">
-            <AlertCircle size={16} /> {error}
+          <div
+            className="mb-5 p-3.5 bg-red-500/10 text-red-300 rounded-lg flex items-start gap-2.5 text-sm border border-red-500/30"
+            role="alert"
+          >
+            <AlertCircle size={18} className="shrink-0 mt-0.5" aria-hidden="true" />
+            <span>{error}</span>
           </div>
         )}
 
         <form onSubmit={handleAuth} className="space-y-4">
           {!isLogin && (
-            <div className="space-y-2">
-              <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">Display Name</label>
+            <div className="space-y-1.5">
+              <label htmlFor="auth-display-name" className="block text-xs font-medium text-text-secondary">
+                Display name
+              </label>
               <div className="relative">
-                <LogIn className="absolute left-3 top-1/2 -translate-y-1/2 text-white/20" size={18} />
+                <User className="absolute left-3 top-1/2 -translate-y-1/2 text-text-dim" size={18} aria-hidden="true" />
                 <input
+                  id="auth-display-name"
                   type="text"
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
-                  className="w-full pl-10 pr-4 py-3 bg-white/5 border border-white/5 text-white rounded-xl focus:ring-2 focus:ring-brand transition-all outline-none"
-                  placeholder="John Doe"
+                  className="w-full min-h-[44px] pl-10 pr-4 bg-bg-main border border-border-main text-base text-text-primary rounded-lg focus:border-brand transition-colors"
+                  placeholder="Your name"
                   required={!isLogin}
                 />
               </div>
             </div>
           )}
 
-          <div className="space-y-2">
-            <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">Email Address</label>
+          <div className="space-y-1.5">
+            <label htmlFor="auth-email" className="block text-xs font-medium text-text-secondary">
+              Email
+            </label>
             <div className="relative">
-              <Mail className="absolute left-3 top-1/2 -translate-y-1/2 text-white/20" size={18} />
+              <Mail className="absolute left-3 top-1/2 -translate-y-1/2 text-text-dim" size={18} aria-hidden="true" />
               <input
+                id="auth-email"
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                className="w-full pl-10 pr-4 py-3 bg-white/5 border border-white/5 text-white rounded-xl focus:ring-2 focus:ring-brand transition-all outline-none"
-                placeholder="scorer@cricmaster.pro"
+                className="w-full min-h-[44px] pl-10 pr-4 bg-bg-main border border-border-main text-base text-text-primary rounded-lg focus:border-brand transition-colors"
+                placeholder="you@example.com"
                 required
               />
             </div>
           </div>
 
-          <div className="space-y-2">
-            <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">Password</label>
+          <div className="space-y-1.5">
+            <label htmlFor="auth-password" className="block text-xs font-medium text-text-secondary">
+              Password
+            </label>
             <div className="relative">
-              <Lock className="absolute left-3 top-1/2 -translate-y-1/2 text-white/20" size={18} />
+              <Lock className="absolute left-3 top-1/2 -translate-y-1/2 text-text-dim" size={18} aria-hidden="true" />
               <input
+                id="auth-password"
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="w-full pl-10 pr-4 py-3 bg-white/5 border border-white/5 text-white rounded-xl focus:ring-2 focus:ring-brand transition-all outline-none"
-                placeholder="••••••••"
+                className="w-full min-h-[44px] pl-10 pr-4 bg-bg-main border border-border-main text-base text-text-primary rounded-lg focus:border-brand transition-colors"
+                placeholder="Enter password"
                 required
               />
             </div>
@@ -151,35 +169,55 @@ export default function Auth() {
           <button
             type="submit"
             disabled={loading}
-            className="w-full bg-brand text-black py-4 rounded-xl font-bold uppercase tracking-widest text-xs hover:bg-white transition-colors disabled:opacity-50 disabled:pointer-events-none flex items-center justify-center gap-2"
+            className="w-full min-h-[44px] bg-brand hover:bg-brand-hover text-black rounded-lg text-sm font-semibold transition-colors disabled:opacity-50 disabled:pointer-events-none flex items-center justify-center gap-2"
           >
-            {loading ? 'Processing...' : isLogin ? <><LogIn size={18} /> Login</> : <><UserPlus size={18} /> Sign Up</>}
+            {loading ? (
+              'Please wait...'
+            ) : isLogin ? (
+              <>
+                <LogIn size={18} aria-hidden="true" /> Sign in
+              </>
+            ) : (
+              <>
+                <UserPlus size={18} aria-hidden="true" /> Sign up
+              </>
+            )}
           </button>
         </form>
 
-        <div className="my-8 flex items-center gap-4">
-          <div className="h-px flex-1 bg-white/10"></div>
-          <span className="text-[10px] font-bold text-white/20">OR</span>
-          <div className="h-px flex-1 bg-white/10"></div>
+        <div className="my-6 flex items-center gap-3">
+          <div className="h-px flex-1 bg-border-main" />
+          <span className="text-xs text-text-dim">or</span>
+          <div className="h-px flex-1 bg-border-main" />
         </div>
 
         <button
           type="button"
           onClick={handleGoogleSignIn}
-          className="w-full bg-white/5 border border-white/10 text-white py-3 rounded-xl font-medium hover:bg-white/10 transition-colors flex items-center justify-center gap-3"
+          className="w-full min-h-[44px] bg-bg-surface hover:bg-border-strong border border-border-main text-text-primary rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-2.5"
         >
-          <img src="https://www.google.com/favicon.ico" alt="Google" className="w-5 h-5" />
+          <img
+            src="https://www.google.com/favicon.ico"
+            alt=""
+            width={18}
+            height={18}
+            loading="lazy"
+            className="w-4.5 h-4.5"
+          />
           Continue with Google
         </button>
 
-        <p className="mt-8 text-center text-sm text-text-dim">
-          {isLogin ? "Don't have an account?" : "Already have an account?"}
+        <p className="mt-6 text-center text-sm text-text-dim">
+          {isLogin ? "Don't have an account?" : 'Already have an account?'}
           <button
             type="button"
-            onClick={() => setIsLogin(!isLogin)}
-            className="ml-2 font-bold text-white underline decoration-brand decoration-2 underline-offset-4"
+            onClick={() => {
+              setIsLogin(!isLogin);
+              setError('');
+            }}
+            className="ml-2 font-semibold text-brand hover:text-brand-hover"
           >
-            {isLogin ? 'Sign Up' : 'Login'}
+            {isLogin ? 'Sign up' : 'Sign in'}
           </button>
         </p>
       </motion.div>

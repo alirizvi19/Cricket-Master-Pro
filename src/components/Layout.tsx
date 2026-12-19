@@ -1,231 +1,311 @@
-// src/components/Layout.tsx
+import React, { useState, useEffect } from 'react';
+import { Link, useNavigate, useLocation } from 'react-router-dom';
+import {
+  Trophy,
+  LogOut,
+  User,
+  Menu,
+  X,
+  LayoutDashboard,
+  Shield,
+  LogIn,
+  Radio,
+  ExternalLink,
+} from 'lucide-react';
+import { motion, AnimatePresence } from 'motion/react';
 import { auth } from '@/src/lib/firebase';
 import { useAuth } from '@/src/lib/hooks';
-import { useNotifications } from '@/src/lib/notifications';
+import { NotificationsProvider, useSharedNotifications, Notification } from '@/src/lib/notifications';
 import NotificationBell from './NotificationBell';
-import { Trophy, LogOut, User, Menu, X, PlusCircle, LayoutDashboard, Shield, LogIn, Activity, ExternalLink } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
-import React, { useState, useEffect } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
 
-export default function Layout({ children }: { children: React.ReactNode }) {
-  const { user, dbUser, loading, isAdmin } = useAuth();
+function LayoutInner({ children }: { children: React.ReactNode }) {
+  const { user, dbUser, isAdmin } = useAuth();
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const navigate = useNavigate();
+  const location = useLocation();
 
-  // Real-time toast mechanics for immediate in-app match notifications
-  const { notifications } = useNotifications(user?.uid);
-  const [activeToast, setActiveToast] = useState<any>(null);
+  const { notifications } = useSharedNotifications();
+  const [activeToast, setActiveToast] = useState<Notification | null>(null);
   const [lastShownNotificationId, setLastShownNotificationId] = useState<string | null>(null);
+
+  const isScoringPage = location.pathname.startsWith('/scoring/');
+
+  useEffect(() => {
+    if (isScoringPage && activeToast) {
+      setActiveToast(null);
+    }
+  }, [isScoringPage, activeToast]);
 
   useEffect(() => {
     if (notifications.length > 0) {
       const topNotification = notifications[0];
-      const isNew = !topNotification.read && 
-                    topNotification.type === 'match_start' && 
-                    topNotification.id !== lastShownNotificationId;
-                    
+      const isNew =
+        !topNotification.read &&
+        topNotification.type === 'match_start' &&
+        topNotification.id !== lastShownNotificationId;
+
       const createdTime = new Date(topNotification.createdAt).getTime();
-      const now = Date.now();
-      const isRecent = now - createdTime < 20000; // 20 seconds buffer
+      const isRecent = Date.now() - createdTime < 20000;
+      const isSameMatchScoringPage =
+        Boolean(topNotification.matchId) &&
+        location.pathname === `/scoring/${topNotification.matchId}`;
 
       if (isNew && isRecent) {
-        setActiveToast(topNotification);
         setLastShownNotificationId(topNotification.id);
-        
-        // Auto-dismiss after 6 seconds
+        if (isSameMatchScoringPage || isScoringPage) {
+          return;
+        }
+        setActiveToast(topNotification);
+
         const timer = setTimeout(() => {
           setActiveToast(null);
         }, 6000);
         return () => clearTimeout(timer);
       }
     }
-  }, [notifications, lastShownNotificationId]);
+  }, [notifications, lastShownNotificationId, location.pathname, isScoringPage]);
 
   const handleLogout = async () => {
     await auth.signOut();
     navigate('/login');
   };
 
+  const navLinkClass = (path: string) =>
+    `min-h-[44px] inline-flex items-center gap-2 px-3 rounded-lg text-sm font-medium transition-colors ${
+      location.pathname === path
+        ? 'text-text-primary bg-bg-surface'
+        : 'text-text-dim hover:text-text-primary hover:bg-bg-elevated'
+    }`;
+
+  const avatarSrc = dbUser?.photoUrl || user?.photoURL || '';
+
   return (
-    <div className="min-h-screen bg-bg-main text-slate-200 font-sans overflow-x-hidden relative">
-      {/* Real-time Dynamic Notification Toast banner popup */}
+    <div className="min-h-screen bg-bg-main text-text-primary font-sans overflow-x-clip relative">
+      {/* Real-time match start toast */}
       <AnimatePresence>
         {activeToast && (
           <motion.div
-            initial={{ opacity: 0, x: 50, scale: 0.95 }}
-            animate={{ opacity: 1, x: 0, scale: 1 }}
-            exit={{ opacity: 0, x: 50, scale: 0.95 }}
-            transition={{ type: 'spring', damping: 20, stiffness: 300 }}
-            className="fixed top-20 right-4 md:right-8 z-[100] w-[calc(100vw-32px)] sm:w-96 bg-bg-secondary/95 backdrop-blur border border-brand/30 rounded-2xl p-4 shadow-[0_20px_50px_rgba(0,0,0,0.5)] flex gap-3 flex-row shadow-brand/10"
+            initial={{ opacity: 0, y: -12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -12 }}
+            transition={{ duration: 0.2, ease: 'easeOut' }}
+            className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-4 md:bottom-6 md:right-6 z-[100] w-[calc(100vw-32px)] sm:w-96 max-w-[calc(100vw-2rem)] bg-bg-secondary border border-border-strong rounded-xl p-4 shadow-xl flex gap-3"
+            role="status"
+            aria-live="polite"
           >
-            <div className="w-9 h-9 flex-shrink-0 bg-brand/10 text-brand border border-brand/20 rounded-xl flex items-center justify-center">
-              <Activity className="w-5 h-5 animate-pulse" />
+            <div className="w-9 h-9 shrink-0 bg-red-500/15 text-red-300 border border-red-500/30 rounded-lg flex items-center justify-center">
+              <Radio className="w-4 h-4" aria-hidden="true" />
             </div>
-            <div className="flex-1 min-w-0 pr-6">
-              <h4 className="text-xs font-black uppercase tracking-wider text-brand mb-0.5">Match Live! 🏏</h4>
-              <p className="text-xs text-slate-300 leading-relaxed mb-2.5">{activeToast.message}</p>
+            <div className="flex-1 min-w-0 pr-8">
+              <h4 className="text-sm font-semibold text-text-primary mb-0.5">Match is live</h4>
+              <p className="text-sm text-text-secondary leading-snug mb-3">{activeToast.message}</p>
               <button
+                type="button"
                 onClick={() => {
                   navigate(`/scoring/${activeToast.matchId}`);
                   setActiveToast(null);
                 }}
-                className="inline-flex items-center gap-1 text-[10px] font-mono font-bold uppercase tracking-wider text-black bg-brand px-3 py-1.5 rounded-lg hover:bg-white transition-colors"
+                className="min-h-[36px] inline-flex items-center gap-1.5 text-xs font-semibold text-black bg-brand px-3 py-1.5 rounded-md hover:bg-brand-hover transition-colors"
               >
-                Enter Scorecard <ExternalLink size={10} />
+                Open scorecard <ExternalLink size={12} aria-hidden="true" />
               </button>
             </div>
             <button
+              type="button"
               onClick={() => setActiveToast(null)}
-              className="absolute top-3 right-3 p-1 rounded-lg text-text-dim hover:text-white hover:bg-white/5 transition-all text-slate-400"
+              aria-label="Dismiss notification"
+              className="absolute top-2 right-2 w-9 h-9 flex items-center justify-center rounded-lg text-text-dim hover:text-text-primary hover:bg-bg-surface transition-colors"
             >
-              <X size={14} />
+              <X size={16} />
             </button>
           </motion.div>
         )}
       </AnimatePresence>
 
       {/* Navigation */}
-      <nav className="sticky top-0 z-50 bg-bg-secondary/80 backdrop-blur-md border-b border-white/5">
-        <div className="mx-auto px-4 md:px-8 h-16 flex items-center justify-between">
-          <Link to="/" className="flex items-center gap-2 group">
-            <div className="w-9 h-9 bg-brand rounded-md flex items-center justify-center transition-transform group-hover:scale-110">
-              <Trophy className="text-black w-5 h-5" />
+      <header className="sticky top-0 z-50 bg-bg-secondary/95 backdrop-blur-sm border-b border-border-main pt-safe">
+        <nav aria-label="Primary navigation" className="max-w-7xl mx-auto px-4 md:px-6 h-16 flex items-center justify-between gap-3 sm:gap-4">
+          <Link to="/" className="min-h-[44px] inline-flex items-center gap-2.5 shrink-0">
+            <div className="w-8 h-8 bg-brand rounded-md flex items-center justify-center">
+              <Trophy className="text-black w-4.5 h-4.5" aria-hidden="true" />
             </div>
-            <span className="font-bold tracking-tight text-xl text-white">CricMaster<span className="text-brand underline decoration-2 underline-offset-4">Pro</span></span>
+            <span className="font-bold tracking-tight text-lg text-text-primary">
+              CricMaster <span className="text-brand">Pro</span>
+            </span>
           </Link>
- 
+
           {/* Desktop Nav */}
-          <div className="hidden md:flex items-center gap-8 text-xs font-bold uppercase tracking-[0.2em]">
-            <Link to="/tournaments" className="text-text-dim hover:text-white transition-colors">Tournaments</Link>
-            {user && <Link to="/dashboard" className="text-text-dim hover:text-brand transition-colors flex items-center gap-2 italic">
-              <LayoutDashboard size={14} /> Dashboard
-            </Link>}
-            {isAdmin && <Link to="/admin" className="text-brand hover:text-white transition-colors flex items-center gap-2 italic">
-              <Shield size={14} /> Admin
-            </Link>}
+          <div className="hidden md:flex items-center gap-2">
+            <Link to="/tournaments" className={navLinkClass('/tournaments')}>
+              Tournaments
+            </Link>
+            {user && (
+              <Link to="/dashboard" className={navLinkClass('/dashboard')}>
+                <LayoutDashboard size={16} aria-hidden="true" />
+                Dashboard
+              </Link>
+            )}
+            {isAdmin && (
+              <Link to="/admin" className={navLinkClass('/admin')}>
+                <Shield size={16} className="text-brand" aria-hidden="true" />
+                Admin
+              </Link>
+            )}
+
             {user ? (
-              <div className="flex items-center gap-4 border-l border-white/10 pl-8">
-                {/* Integration of real-time Notification Bell container */}
+              <div className="flex items-center gap-2 border-l border-border-main pl-4 ml-2">
                 <NotificationBell />
 
-                <Link to="/profile" className="flex items-center gap-2 group">
-                  <div className="w-8 h-8 rounded-full bg-white/5 border border-white/10 flex items-center justify-center overflow-hidden transition-all group-hover:border-brand">
-                    {dbUser?.photoUrl ? (
-                      <img src={dbUser.photoUrl} alt="Profile" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
-                    ) : user.photoURL ? (
-                      <img src={user.photoURL} alt="Profile" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                <Link
+                  to="/profile"
+                  className="min-h-[44px] inline-flex items-center gap-2.5 px-2.5 rounded-lg hover:bg-bg-elevated transition-colors"
+                >
+                  <div className="w-8 h-8 rounded-full bg-bg-surface border border-border-main flex items-center justify-center overflow-hidden shrink-0">
+                    {avatarSrc ? (
+                      <img
+                        src={avatarSrc}
+                        alt={user.displayName || 'Profile'}
+                        width={32}
+                        height={32}
+                        loading="lazy"
+                        className="w-full h-full object-cover"
+                        referrerPolicy="no-referrer"
+                      />
                     ) : (
-                      <User size={14} className="text-brand" />
+                      <User size={15} className="text-text-secondary" aria-hidden="true" />
                     )}
                   </div>
-                  <span className="text-[10px] font-mono text-white tracking-widest group-hover:text-brand transition-colors">{user.displayName || user.email?.split('@')[0]}</span>
+                  <span className="text-sm font-medium text-text-primary max-w-[140px] truncate">
+                    {user.displayName || user.email?.split('@')[0]}
+                  </span>
                 </Link>
-                <button onClick={handleLogout} className="p-2 text-text-dim hover:text-red-400 transition-colors">
-                  <LogOut size={16} />
+
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  aria-label="Sign out"
+                  title="Sign out"
+                  className="w-11 h-11 inline-flex items-center justify-center rounded-lg text-text-dim hover:text-red-300 hover:bg-bg-elevated transition-colors"
+                >
+                  <LogOut size={18} aria-hidden="true" />
                 </button>
               </div>
             ) : (
-              <Link to="/login" className="bg-brand text-black px-6 py-2 rounded-lg font-bold hover:bg-white transition-colors uppercase tracking-widest text-[10px]">
-                Login
+              <Link
+                to="/login"
+                className="ml-2 min-h-[44px] inline-flex items-center justify-center bg-brand text-black px-5 rounded-lg text-sm font-semibold hover:bg-brand-hover transition-colors"
+              >
+                Sign in
               </Link>
             )}
           </div>
- 
-          {/* Mobile Menu Toggle & Actions */}
-          <div className="md:hidden flex items-center gap-2">
+
+          {/* Mobile actions */}
+          <div className="md:hidden flex items-center gap-1">
             {user && <NotificationBell />}
-            <button className="p-2 text-text-dim hover:text-white transition-colors" onClick={() => setIsMenuOpen(!isMenuOpen)}>
-              {isMenuOpen ? <X /> : <Menu />}
+            <button
+              type="button"
+              aria-label={isMenuOpen ? 'Close menu' : 'Open menu'}
+              aria-expanded={isMenuOpen}
+              className="w-11 h-11 inline-flex items-center justify-center rounded-lg text-text-secondary hover:text-text-primary hover:bg-bg-elevated transition-colors"
+              onClick={() => setIsMenuOpen(!isMenuOpen)}
+            >
+              {isMenuOpen ? <X size={20} /> : <Menu size={20} />}
             </button>
           </div>
-        </div>
-      </nav>
+        </nav>
+      </header>
 
       {/* Mobile Drawer */}
       <AnimatePresence>
         {isMenuOpen && (
           <>
-            {/* Backdrop Overlay */}
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
+              transition={{ duration: 0.15 }}
               onClick={() => setIsMenuOpen(false)}
-              className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-sm md:hidden"
+              className="fixed inset-0 z-[60] bg-black/60 md:hidden"
             />
 
-            {/* Side Sheet */}
             <motion.div
               initial={{ x: '100%' }}
               animate={{ x: 0 }}
               exit={{ x: '100%' }}
-              transition={{ type: 'spring', damping: 25, stiffness: 220 }}
-              className="fixed right-0 top-0 bottom-0 w-4/5 max-w-sm z-[70] bg-bg-secondary border-l border-white/5 shadow-2xl flex flex-col justify-between md:hidden"
+              transition={{ duration: 0.2, ease: 'easeOut' }}
+              className="fixed right-0 top-0 bottom-0 w-4/5 max-w-xs z-[70] bg-bg-secondary border-l border-border-main shadow-2xl flex flex-col overflow-y-auto pt-safe pb-safe md:hidden"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Mobile menu"
             >
-              <div className="p-6 flex flex-col h-full justify-between">
+              <div className="p-4 flex flex-col flex-1 justify-between gap-6">
                 <div>
-                  {/* Drawer Header */}
-                  <div className="flex items-center justify-between mb-8 pb-4 border-b border-white/5">
-                    <div className="flex items-center gap-2">
-                      <div className="w-8 h-8 bg-brand rounded flex items-center justify-center">
-                        <Trophy className="text-black w-4.5 h-4.5" />
-                      </div>
-                      <span className="font-bold tracking-tight text-lg text-white">Menu</span>
-                    </div>
-                    <button 
-                      onClick={() => setIsMenuOpen(false)} 
-                      className="p-1.5 rounded-lg text-text-dim hover:text-white transition-colors bg-white/5 hover:bg-white/10"
+                  <div className="flex items-center justify-between mb-6 pb-3 border-b border-border-main">
+                    <span className="font-semibold text-base text-text-primary">Menu</span>
+                    <button
+                      type="button"
+                      onClick={() => setIsMenuOpen(false)}
+                      aria-label="Close menu"
+                      className="w-11 h-11 inline-flex items-center justify-center rounded-lg text-text-dim hover:text-text-primary hover:bg-bg-surface transition-colors"
                     >
-                      <X size={18} />
+                      <X size={20} />
                     </button>
                   </div>
 
-                  {/* User Authentication Card */}
                   {user ? (
-                    <div className="bg-white/5 border border-white/5 rounded-xl p-4 mb-8">
+                    <div className="bg-bg-elevated border border-border-main rounded-xl p-3.5 mb-5">
                       <div className="flex items-center gap-3">
-                        <div className="w-10 h-10 rounded-full bg-white/5 border border-brand/20 flex items-center justify-center overflow-hidden">
-                          {dbUser?.photoUrl ? (
-                            <img src={dbUser.photoUrl} alt="Profile" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
-                          ) : user.photoURL ? (
-                            <img src={user.photoURL} alt="Profile" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                        <div className="w-10 h-10 rounded-full bg-bg-surface border border-border-main flex items-center justify-center overflow-hidden shrink-0">
+                          {avatarSrc ? (
+                            <img
+                              src={avatarSrc}
+                              alt={user.displayName || 'Profile'}
+                              width={40}
+                              height={40}
+                              loading="lazy"
+                              className="w-full h-full object-cover"
+                              referrerPolicy="no-referrer"
+                            />
                           ) : (
-                            <User className="text-brand w-5 h-5" />
+                            <User className="text-text-secondary w-5 h-5" aria-hidden="true" />
                           )}
                         </div>
                         <div className="flex-1 min-w-0">
-                          <h4 className="text-sm font-bold text-white truncate">{user.displayName || user.email?.split('@')[0]}</h4>
-                          <p className="text-[10px] font-mono text-text-dim truncate">{user.email}</p>
+                          <div className="text-sm font-semibold text-text-primary truncate">
+                            {user.displayName || user.email?.split('@')[0]}
+                          </div>
+                          <div className="text-xs text-text-dim truncate">{user.email}</div>
                         </div>
                       </div>
                       {isAdmin && (
-                        <div className="mt-3 inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider bg-brand/10 text-brand border border-brand/20">
-                          <Shield size={10} /> Admin Access
+                        <div className="mt-2.5 inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-xs font-medium bg-brand-muted text-amber-300 border border-brand-border">
+                          <Shield size={12} aria-hidden="true" /> Admin
                         </div>
                       )}
                     </div>
                   ) : (
-                    <div className="bg-white/5 border border-white/5 rounded-xl p-4 mb-8">
-                      <p className="text-xs text-text-dim leading-relaxed mb-3">Sign in to your account to manage tournaments, keep scores, and track your statistics.</p>
+                    <div className="bg-bg-elevated border border-border-main rounded-xl p-4 mb-5">
+                      <p className="text-sm text-text-secondary mb-3">
+                        Sign in to manage tournaments, keep scores, and view your stats.
+                      </p>
                       <Link
                         to="/login"
                         onClick={() => setIsMenuOpen(false)}
-                        className="w-full h-9 bg-brand hover:bg-white text-black rounded-lg flex items-center justify-center gap-2 font-bold text-xs uppercase tracking-wider transition-colors"
+                        className="w-full min-h-[44px] bg-brand hover:bg-brand-hover text-black rounded-lg flex items-center justify-center gap-2 font-semibold text-sm transition-colors"
                       >
-                        <LogIn size={14} /> Login
+                        <LogIn size={16} aria-hidden="true" /> Sign in
                       </Link>
                     </div>
                   )}
 
-                  {/* Navigation Links */}
-                  <div className="flex flex-col gap-2">
+                  <div className="flex flex-col gap-1">
                     <Link
                       to="/tournaments"
                       onClick={() => setIsMenuOpen(false)}
-                      className="flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium text-text-dim hover:text-white hover:bg-white/5 transition-all"
+                      className="min-h-[44px] flex items-center gap-3 px-3 rounded-lg text-sm font-medium text-text-secondary hover:text-text-primary hover:bg-bg-elevated transition-colors"
                     >
-                      <Trophy size={18} className="text-brand/80" />
+                      <Trophy size={18} className="text-text-dim" aria-hidden="true" />
                       <span>Tournaments</span>
                     </Link>
 
@@ -233,9 +313,9 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                       <Link
                         to="/dashboard"
                         onClick={() => setIsMenuOpen(false)}
-                        className="flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium text-text-dim hover:text-white hover:bg-white/5 transition-all"
+                        className="min-h-[44px] flex items-center gap-3 px-3 rounded-lg text-sm font-medium text-text-secondary hover:text-text-primary hover:bg-bg-elevated transition-colors"
                       >
-                        <LayoutDashboard size={18} className="text-brand/80" />
+                        <LayoutDashboard size={18} className="text-text-dim" aria-hidden="true" />
                         <span>Dashboard</span>
                       </Link>
                     )}
@@ -244,10 +324,10 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                       <Link
                         to="/admin"
                         onClick={() => setIsMenuOpen(false)}
-                        className="flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium text-brand hover:bg-brand/10 transition-all border border-brand/10"
+                        className="min-h-[44px] flex items-center gap-3 px-3 rounded-lg text-sm font-medium text-amber-300 hover:bg-brand-muted transition-colors"
                       >
-                        <Shield size={18} />
-                        <span>Admin Panel</span>
+                        <Shield size={18} aria-hidden="true" />
+                        <span>Admin</span>
                       </Link>
                     )}
 
@@ -255,26 +335,26 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                       <Link
                         to="/profile"
                         onClick={() => setIsMenuOpen(false)}
-                        className="flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium text-text-dim hover:text-white hover:bg-white/5 transition-all"
+                        className="min-h-[44px] flex items-center gap-3 px-3 rounded-lg text-sm font-medium text-text-secondary hover:text-text-primary hover:bg-bg-elevated transition-colors"
                       >
-                        <User size={18} className="text-brand/80" />
-                        <span>My Profile</span>
+                        <User size={18} className="text-text-dim" aria-hidden="true" />
+                        <span>Profile</span>
                       </Link>
                     )}
                   </div>
                 </div>
 
-                {/* Logout / Footer at the bottom */}
                 {user && (
-                  <div className="pt-4 border-t border-white/5">
+                  <div className="pt-4 border-t border-border-main">
                     <button
+                      type="button"
                       onClick={() => {
                         setIsMenuOpen(false);
                         handleLogout();
                       }}
-                      className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-lg text-sm font-bold text-red-100 hover:text-white hover:bg-red-500/10 transition-colors border border-red-500/10"
+                      className="w-full min-h-[44px] flex items-center justify-center gap-2 px-4 rounded-lg text-sm font-medium text-red-300 hover:bg-red-500/10 transition-colors border border-red-500/20"
                     >
-                      <LogOut size={16} /> Logout
+                      <LogOut size={16} aria-hidden="true" /> Sign out
                     </button>
                   </div>
                 )}
@@ -284,9 +364,16 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         )}
       </AnimatePresence>
 
-      <main className="w-full min-h-[calc(100vh-64px)]">
-        {children}
-      </main>
+      <main className="w-full min-h-[calc(100vh-64px)]">{children}</main>
     </div>
+  );
+}
+
+export default function Layout({ children }: { children: React.ReactNode }) {
+  const { user } = useAuth();
+  return (
+    <NotificationsProvider userId={user?.uid}>
+      <LayoutInner>{children}</LayoutInner>
+    </NotificationsProvider>
   );
 }

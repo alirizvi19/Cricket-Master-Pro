@@ -16,7 +16,9 @@ export function useAuth() {
     const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
       setUser(user);
       if (user) {
-        if (user.email === 'ali.ammar.rizvi13@gmail.com') {
+        const isVerifiedAdminEmail =
+          user.email === 'ali.ammar.rizvi13@gmail.com' && user.emailVerified;
+        if (isVerifiedAdminEmail) {
           setIsAdmin(true);
           setUserRole('admin');
         }
@@ -26,8 +28,8 @@ export function useAuth() {
             if (userDoc.exists()) {
               const data = userDoc.data();
               setDbUser(data);
-              setIsAdmin(data.role === 'admin' || user.email === 'ali.ammar.rizvi13@gmail.com');
-              setUserRole(user.email === 'ali.ammar.rizvi13@gmail.com' ? 'admin' : (data.role || 'viewer'));
+              setIsAdmin(data.role === 'admin' || isVerifiedAdminEmail);
+              setUserRole(isVerifiedAdminEmail ? 'admin' : (data.role || 'viewer'));
             } else {
               setDbUser(null);
             }

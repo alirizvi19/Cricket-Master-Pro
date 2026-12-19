@@ -3,14 +3,14 @@ import { db } from '../lib/firebase';
 import { collection, getDocs, doc, updateDoc } from 'firebase/firestore';
 import { useAuth } from '../lib/hooks';
 import Loading from '../components/Loading';
-import { Shield, ShieldAlert, Users, Check, Edit2, User, Search, ChevronLeft, ChevronRight } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
+import { Shield, Users, User, Search, ChevronLeft, ChevronRight, AlertCircle } from 'lucide-react';
 import { Navigate } from 'react-router-dom';
 
 export default function Admin() {
   const { user, isAdmin, loading: authLoading } = useAuth();
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [updating, setUpdating] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
@@ -26,15 +26,14 @@ export default function Admin() {
   }, [isAdmin, authLoading]);
 
   const fetchUsers = async () => {
+    setError(null);
+    setLoading(true);
     try {
       const snap = await getDocs(collection(db, 'users'));
-      const usersData = snap.docs.map(doc => ({
-        uid: doc.id,
-        ...doc.data()
-      }));
-      setUsers(usersData);
-    } catch (error) {
-      console.error("Error fetching users:", error);
+      setUsers(snap.docs.map((d) => ({ uid: d.id, ...d.data() })));
+    } catch (err) {
+      console.error('Error fetching users:', err);
+      setError('Could not load users.');
     } finally {
       setLoading(false);
     }
@@ -42,29 +41,30 @@ export default function Admin() {
 
   const updateUserAccess = async (uid: string, accessRole: string) => {
     setUpdating(uid);
+    setError(null);
     try {
-      await updateDoc(doc(db, 'users', uid), {
-        role: accessRole
-      });
-      setUsers(users.map(u => u.uid === uid ? { ...u, role: accessRole } : u));
-    } catch (error) {
-      console.error("Error updating user:", error);
-      alert("Failed to update user access.");
+      await updateDoc(doc(db, 'users', uid), { role: accessRole });
+      setUsers((prev) => prev.map((u) => (u.uid === uid ? { ...u, role: accessRole } : u)));
+    } catch (err) {
+      console.error('Error updating user:', err);
+      setError('Could not update user role. Please try again.');
     } finally {
       setUpdating(null);
     }
   };
 
   const filteredUsers = useMemo(() => {
-    return users.filter(u => {
-      const emailMatch = u.email?.toLowerCase().includes(searchQuery.toLowerCase());
-      const nameMatch = u.displayName?.toLowerCase().includes(searchQuery.toLowerCase());
-      return emailMatch || nameMatch;
-    });
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return users;
+    return users.filter(
+      (u) =>
+        (u.email || '').toLowerCase().includes(q) ||
+        (u.displayName || '').toLowerCase().includes(q)
+    );
   }, [users, searchQuery]);
 
   const totalPages = Math.ceil(filteredUsers.length / ITEMS_PER_PAGE);
-  
+
   const paginatedUsers = useMemo(() => {
     const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
     return filteredUsers.slice(startIndex, startIndex + ITEMS_PER_PAGE);
@@ -74,130 +74,143 @@ export default function Admin() {
     setCurrentPage(1);
   }, [searchQuery]);
 
-  if (authLoading || loading) return <Loading />;
-  
-  // Protect route
-  if (!isAdmin) {
-    return <Navigate to="/dashboard" replace />;
-  }
+  if (authLoading || loading) return <Loading label="Loading users..." />;
+  if (!isAdmin) return <Navigate to="/dashboard" replace />;
 
   return (
-    <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 md:py-24 space-y-8">
-      <header className="flex flex-col md:flex-row md:items-end justify-between gap-6 pb-8 border-b border-white/10">
-        <div className="space-y-2">
-          <div className="flex items-center gap-3 text-brand mb-4">
-            <Shield size={32} />
-            <span className="text-sm font-bold uppercase tracking-[0.3em]">Admin Control</span>
+    <div className="max-w-7xl mx-auto px-4 md:px-6 pt-6 md:pt-8 pb-12 space-y-6">
+      <header className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-5 border-b border-border-main">
+        <div className="space-y-1">
+          <div className="inline-flex items-center gap-2 text-xs font-medium text-brand">
+            <Shield size={15} aria-hidden="true" />
+            Admin
           </div>
-          <h1 className="text-4xl md:text-5xl font-black uppercase tracking-tighter text-white italic">
-            User Management
+          <h1 className="text-2xl md:text-[32px] font-bold tracking-tight text-text-primary">
+            Users
           </h1>
-          <p className="text-text-dim max-w-xl text-sm leading-relaxed">
-            Manage player access and scoring permissions across the platform.
+          <p className="text-sm text-text-dim">
+            Choose who can view, score, or manage tournaments.
           </p>
+        </div>
+
+        <div className="relative w-full md:w-80">
+          <Search
+            size={18}
+            className="absolute left-3 top-1/2 -translate-y-1/2 text-text-dim pointer-events-none"
+            aria-hidden="true"
+          />
+          <input
+            type="search"
+            placeholder="Search by name or email"
+            aria-label="Search users"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            className="w-full min-h-[44px] bg-bg-secondary border border-border-main rounded-lg pl-10 pr-4 text-base text-text-primary placeholder:text-text-dim focus:border-brand transition-colors"
+          />
         </div>
       </header>
 
-      <div className="relative max-w-md">
-        <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
-          <Search size={18} className="text-text-dim" />
+      {error && (
+        <div
+          className="p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-sm flex items-center gap-2"
+          role="alert"
+        >
+          <AlertCircle size={18} aria-hidden="true" />
+          <span>{error}</span>
         </div>
-        <input
-          type="text"
-          placeholder="Search users by name or email..."
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          className="w-full bg-white/5 border border-white/10 rounded-2xl py-3 pl-12 pr-4 text-white text-sm focus:outline-none focus:border-brand focus:ring-1 focus:ring-brand transition-all placeholder:text-text-dim/50"
-        />
-      </div>
+      )}
 
-      <div className="grid gap-4">
-        {paginatedUsers.map(u => (
-          <div key={u.uid} className="bg-white/5 border border-white/10 rounded-3xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-6 hover:bg-white/10 transition-colors">
-            
-            <div className="flex items-center gap-4">
-              <div className="w-12 h-12 rounded-full bg-black/50 border border-white/10 flex items-center justify-center overflow-hidden">
+      <div className="space-y-2.5">
+        {paginatedUsers.map((u) => (
+          <div
+            key={u.uid}
+            className="bg-bg-secondary border border-border-main rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-11 h-11 rounded-full bg-bg-surface border border-border-main flex items-center justify-center overflow-hidden shrink-0">
                 {u.photoUrl ? (
-                  <img src={u.photoUrl} alt="Avatar" className="w-full h-full object-cover" />
+                  <img
+                    src={u.photoUrl}
+                    alt={u.displayName || 'User avatar'}
+                    width={44}
+                    height={44}
+                    loading="lazy"
+                    className="w-full h-full object-cover"
+                    referrerPolicy="no-referrer"
+                  />
                 ) : (
-                  <User size={20} className="text-brand" />
+                  <User size={18} className="text-text-secondary" aria-hidden="true" />
                 )}
               </div>
-              <div>
-                <h3 className="font-bold text-white text-lg">{u.displayName || 'Unknown Player'}</h3>
-                <p className="text-text-dim text-xs font-mono">{u.email}</p>
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold text-text-primary truncate">
+                  {u.displayName || 'Unknown user'}
+                </h2>
+                <p className="text-xs text-text-dim truncate">{u.email}</p>
                 {u.playerRole && (
-                  <span className="inline-block mt-1 px-2 py-0.5 bg-brand/10 text-brand text-[9px] font-bold uppercase tracking-widest rounded-full">
+                  <span className="inline-block mt-1 px-2 py-0.5 bg-bg-surface border border-border-main text-text-secondary text-xs font-medium rounded">
                     {u.playerRole}
                   </span>
                 )}
               </div>
             </div>
 
-            <div className="flex items-center gap-4 bg-black/30 p-2 border border-white/5 rounded-2xl">
-              <div className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">Access:</div>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <label htmlFor={`role-${u.uid}`} className="text-xs font-medium text-text-dim">
+                Role
+              </label>
               <select
+                id={`role-${u.uid}`}
                 value={u.role || 'viewer'}
                 onChange={(e) => updateUserAccess(u.uid, e.target.value)}
                 disabled={updating === u.uid || u.email === user?.email}
-                className="bg-transparent text-white text-xs font-bold uppercase outline-none cursor-pointer pr-4 hover:text-brand focus:text-brand disabled:opacity-50 transition-colors"
-                style={{ WebkitAppearance: 'none', MozAppearance: 'none' }}
+                className="min-h-[44px] px-3 bg-bg-main border border-border-main rounded-lg text-base text-text-primary focus:border-brand disabled:opacity-50 transition-colors"
               >
-                <option value="viewer" className="text-black bg-white">View Only</option>
-                <option value="scorer" className="text-black bg-white">Scorer</option>
-                <option value="admin" className="text-black bg-white">Admin</option>
+                <option value="viewer">Viewer</option>
+                <option value="scorer">Scorer</option>
+                <option value="admin">Admin</option>
               </select>
             </div>
-
           </div>
         ))}
 
         {filteredUsers.length === 0 && (
-          <div className="text-center py-20 bg-white/5 border border-white/10 rounded-3xl">
-            <Users size={48} className="mx-auto text-text-dim mb-4" />
-            <h3 className="text-xl font-bold text-white italic">
-              {searchQuery ? 'No matching users found' : 'No players found'}
+          <div className="text-center py-14 bg-bg-secondary border border-dashed border-border-strong rounded-xl space-y-2">
+            <Users size={36} className="mx-auto text-text-dim" aria-hidden="true" />
+            <h3 className="text-base font-semibold text-text-primary">
+              {searchQuery.trim() ? 'No matching users' : 'No users found'}
             </h3>
           </div>
         )}
       </div>
 
       {totalPages > 1 && (
-        <div className="flex items-center justify-center gap-2 pt-8">
+        <div className="flex items-center justify-center gap-2 pt-4">
           <button
-            onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+            type="button"
+            onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
             disabled={currentPage === 1}
-            className="p-2 border border-white/10 rounded-xl text-text-dim hover:text-white hover:bg-white/5 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
+            aria-label="Previous page"
+            className="w-11 h-11 inline-flex items-center justify-center border border-border-main bg-bg-secondary rounded-lg text-text-secondary hover:text-text-primary hover:bg-bg-elevated disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
           >
-            <ChevronLeft size={20} />
+            <ChevronLeft size={18} />
           </button>
-          
-          <div className="flex items-center gap-2">
-            {Array.from({ length: totalPages }, (_, i) => i + 1).map(page => (
-              <button
-                key={page}
-                onClick={() => setCurrentPage(page)}
-                className={`w-10 h-10 rounded-xl text-sm font-bold transition-all ${
-                  currentPage === page 
-                    ? 'bg-brand text-black'
-                    : 'border border-white/10 text-text-dim hover:text-white hover:bg-white/5'
-                }`}
-              >
-                {page}
-              </button>
-            ))}
-          </div>
+
+          <span className="px-3 text-sm text-text-secondary tabular-nums">
+            Page {currentPage} of {totalPages}
+          </span>
 
           <button
-            onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+            type="button"
+            onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
             disabled={currentPage === totalPages}
-            className="p-2 border border-white/10 rounded-xl text-text-dim hover:text-white hover:bg-white/5 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
+            aria-label="Next page"
+            className="w-11 h-11 inline-flex items-center justify-center border border-border-main bg-bg-secondary rounded-lg text-text-secondary hover:text-text-primary hover:bg-bg-elevated disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
           >
-            <ChevronRight size={20} />
+            <ChevronRight size={18} />
           </button>
         </div>
       )}
     </div>
   );
 }
-

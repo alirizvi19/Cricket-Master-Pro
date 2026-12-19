@@ -2,6 +2,9 @@
 import { db, handleFirestoreError, OperationType } from "@/src/lib/firebase";
 import { useAuth } from "@/src/lib/hooks";
 import { sendMatchStartNotifications } from "@/src/lib/notifications";
+import { sortAndNumberMatches, getMatchNumberMap } from "@/src/lib/matchOrder";
+import { getMatchResultText, isMatchAwaitingFinalization } from "@/src/lib/matchResult";
+import { countsAsBallFaced, isLegalBall, pluralize, formatOversLabel } from "@/src/lib/ballStats";
 import {
   doc,
   getDoc,
@@ -16,8 +19,10 @@ import {
   arrayRemove,
   orderBy,
   onSnapshot,
+  runTransaction,
 } from "firebase/firestore";
-import React, { useState, useEffect, useRef, useMemo } from "react";
+import React, { useState, useEffect, useRef, useMemo, Suspense } from "react";
+import { lazyWithRetry, importWithRetry } from "@/src/lib/lazyWithRetry";
 import { useParams, Link, useSearchParams } from "react-router-dom";
 import {
   Users,
@@ -54,39 +59,34 @@ import {
   Medal,
   Crown,
   TrendingUp,
-  Trophy,
 } from "lucide-react";
-import ImageCropper, { compressAndResizeFile } from "../components/ImageCropper";
+import { compressAndResizeFile } from "../lib/imageUtils";
+import StatusBadge from "../components/StatusBadge";
 import Markdown from "react-markdown";
-import MatchAnalyticsChart from "../components/MatchAnalyticsChart";
-import {
-  PieChart,
-  Pie,
-  Cell,
-  ResponsiveContainer,
-  Tooltip as RechartsTooltip,
-  LineChart,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  BarChart,
-  Bar,
-  Legend,
-  RadarChart,
-  PolarGrid,
-  PolarAngleAxis,
-  PolarRadiusAxis,
-  Radar,
-} from "recharts";
 import { motion, AnimatePresence } from "motion/react";
 import Loading from "../components/Loading";
 import { useNavigate } from "react-router-dom";
 import { ref, uploadBytes, uploadString, getDownloadURL } from "firebase/storage";
 import { storage } from "@/src/lib/firebase";
 import { getAccessToken, googleSignIn } from "@/src/lib/authGoogle";
-import { exportTournamentToSheets } from "@/src/lib/exportToSheets";
-import { exportTournamentToPDF } from "@/src/lib/exportToPdf";
+
+const ImageCropper = lazyWithRetry(() => import("../components/ImageCropper"));
+const MatchAnalyticsChart = lazyWithRetry(() => import("../components/MatchAnalyticsChart"));
+const StandingsAnalyticsChart = lazyWithRetry(() =>
+  import("../components/TournamentCharts").then((m) => ({ default: m.StandingsAnalyticsChart }))
+);
+const PlayerPerformanceRadar = lazyWithRetry(() =>
+  import("../components/TournamentCharts").then((m) => ({ default: m.PlayerPerformanceRadar }))
+);
+const WagonWheelChart = lazyWithRetry(() =>
+  import("../components/TournamentCharts").then((m) => ({ default: m.WagonWheelChart }))
+);
+const WormChart = lazyWithRetry(() =>
+  import("../components/TournamentCharts").then((m) => ({ default: m.WormChart }))
+);
+const PlayerComparisonRadar = lazyWithRetry(() =>
+  import("../components/TournamentCharts").then((m) => ({ default: m.PlayerComparisonRadar }))
+);
 
 const getShareableUrl = (path: string) => {
   const { protocol, host } = window.location;
@@ -95,6 +95,9 @@ const getShareableUrl = (path: string) => {
   const shareableHost = host.replace("ais-dev-", "ais-pre-");
   return `${protocol}//${shareableHost}${path}`;
 };
+
+const isUploadedImageDataUrl = (url?: string | null): boolean =>
+  typeof url === "string" && url.trim().toLowerCase().startsWith("data:image");
 
 const copyTextToClipboard = async (text: string): Promise<boolean> => {
   if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -140,21 +143,27 @@ export default function TournamentDetail() {
   const [usersMap, setUsersMap] = useState<Record<string, any>>({});
 
   useEffect(() => {
-    const unsubscribe = onSnapshot(
-      collection(db, "users"),
-      (snapshot) => {
+    if (!user) {
+      setUsersMap({});
+      return;
+    }
+    let cancelled = false;
+    getDocs(collection(db, "users"))
+      .then((snapshot) => {
+        if (cancelled) return;
         const uMap: Record<string, any> = {};
         snapshot.docs.forEach((docSnap) => {
           uMap[docSnap.id] = { uid: docSnap.id, ...docSnap.data() };
         });
         setUsersMap(uMap);
-      },
-      (err) => {
-        console.error("Error listening to users map:", err);
-      }
-    );
-    return () => unsubscribe();
-  }, []);
+      })
+      .catch((err) => {
+        console.error("Error fetching users map:", err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
 
   const mappedTeams = useMemo(() => {
     return teams.map((team) => {
@@ -195,6 +204,21 @@ export default function TournamentDetail() {
 
   const [showTeamModal, setShowTeamModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [settingsForm, setSettingsForm] = useState({
+    name: "",
+    location: "",
+    startDate: "",
+    endDate: "",
+    logoUrl: "",
+    status: "upcoming",
+    isPublic: true,
+    oversPerMatch: 20,
+  });
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [settingsSuccess, setSettingsSuccess] = useState<string | null>(null);
+  const [cropSettingsLogo, setCropSettingsLogo] = useState<string | null>(null);
+  const [uploadingSettingsLogo, setUploadingSettingsLogo] = useState(false);
   const [showScorerJoinConfirmation, setShowScorerJoinConfirmation] =
     useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -218,6 +242,146 @@ export default function TournamentDetail() {
 
   const [uploadingNewTeamLogo, setUploadingNewTeamLogo] = useState(false);
   const [cropNewTeamLogo, setCropNewTeamLogo] = useState<string | null>(null);
+
+  const toDateInputValue = (value?: string | null) => {
+    if (!value) return "";
+    if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+    const parsed = new Date(value);
+    if (Number.isNaN(parsed.getTime())) return "";
+    const yyyy = parsed.getFullYear();
+    const mm = String(parsed.getMonth() + 1).padStart(2, "0");
+    const dd = String(parsed.getDate()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd}`;
+  };
+
+  const openSettingsModal = () => {
+    if (!tournament) return;
+    setSettingsForm({
+      name: tournament.name || "",
+      location: tournament.location || "",
+      startDate: toDateInputValue(tournament.startDate),
+      endDate: toDateInputValue(tournament.endDate),
+      logoUrl: tournament.logoUrl || "",
+      status: tournament.status || "upcoming",
+      isPublic: Boolean(tournament.isPublic),
+      oversPerMatch: Number(tournament.oversPerMatch) || 20,
+    });
+    setSettingsError(null);
+    setSettingsSuccess(null);
+    setShowSettingsModal(true);
+  };
+
+  const handleSettingsLogoSelect = async (file: File) => {
+    setUploadingSettingsLogo(true);
+    setSettingsError(null);
+    try {
+      const compressedSrc = await compressAndResizeFile(file, 800, 0.85);
+      setCropSettingsLogo(compressedSrc);
+    } catch (err) {
+      console.error("Settings logo pre-compression failed:", err);
+      setSettingsError("Could not read that image file. Please try another image.");
+    } finally {
+      setUploadingSettingsLogo(false);
+    }
+  };
+
+  const handleApplySettingsLogoCrop = async (croppedImage: string) => {
+    if (!id) return;
+    setCropSettingsLogo(null);
+    setUploadingSettingsLogo(true);
+    setSettingsError(null);
+
+    const withTimeout = <T,>(promise: Promise<T>, timeoutMs: number = 3000): Promise<T> => {
+      return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Upload timed out")), timeoutMs);
+        promise
+          .then((res) => {
+            clearTimeout(timer);
+            resolve(res);
+          })
+          .catch((err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+      });
+    };
+
+    try {
+      let logoUrl = croppedImage;
+      try {
+        const storageRef = ref(storage, `tournaments/${id}/${Date.now()}_logo.jpg`);
+        await withTimeout(uploadString(storageRef, croppedImage, "data_url"), 3000);
+        logoUrl = await withTimeout(getDownloadURL(storageRef), 3000);
+      } catch (storageError) {
+        console.warn("Storage upload failed for settings logo, using data URI fallback:", storageError);
+      }
+      setSettingsForm((prev) => ({ ...prev, logoUrl }));
+    } catch (err) {
+      console.error("Settings logo apply failed:", err);
+      setSettingsError("Could not prepare the logo image. Please try again.");
+    } finally {
+      setUploadingSettingsLogo(false);
+    }
+  };
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!id) return;
+    setSettingsError(null);
+    setSettingsSuccess(null);
+
+    const trimmedName = settingsForm.name.trim();
+    const trimmedLocation = settingsForm.location.trim();
+    const parsedOvers = Math.round(Number(settingsForm.oversPerMatch));
+
+    if (!trimmedName) {
+      setSettingsError("Tournament name is required.");
+      return;
+    }
+    if (trimmedName.length > 100) {
+      setSettingsError("Tournament name must be 100 characters or fewer.");
+      return;
+    }
+    if (trimmedLocation.length > 100) {
+      setSettingsError("Location must be 100 characters or fewer.");
+      return;
+    }
+    if (!Number.isFinite(parsedOvers) || parsedOvers < 1 || parsedOvers > 50) {
+      setSettingsError("Overs per match must be between 1 and 50.");
+      return;
+    }
+    if (settingsForm.startDate && settingsForm.endDate && settingsForm.endDate < settingsForm.startDate) {
+      setSettingsError("End date cannot be earlier than start date.");
+      return;
+    }
+
+    const payload: Record<string, any> = {
+      name: trimmedName,
+      location: trimmedLocation,
+      startDate: settingsForm.startDate ? new Date(`${settingsForm.startDate}T00:00:00.000Z`).toISOString() : "",
+      endDate: settingsForm.endDate ? new Date(`${settingsForm.endDate}T00:00:00.000Z`).toISOString() : "",
+      logoUrl: settingsForm.logoUrl.trim() || null,
+      status: settingsForm.status,
+      isPublic: Boolean(settingsForm.isPublic),
+      oversPerMatch: parsedOvers,
+    };
+
+    setSavingSettings(true);
+    try {
+      await updateDoc(doc(db, "tournaments", id), payload);
+      setTournament((prev: any) => (prev ? { ...prev, ...payload } : prev));
+      setSettingsSuccess("Settings saved successfully.");
+    } catch (err: any) {
+      console.error("Failed to save tournament settings:", err);
+      setSettingsError(
+        err?.message
+          ? `Could not save settings: ${err.message}`
+          : "Could not save tournament settings. Please check your permissions and try again."
+      );
+    } finally {
+      setSavingSettings(false);
+    }
+  };
 
   const handleApplyNewTeamLogoCrop = async (croppedImage: string) => {
     setCropNewTeamLogo(null);
@@ -417,16 +581,14 @@ export default function TournamentDetail() {
   const fetchTournamentData = async () => {
     if (!id) return;
     try {
-      const docSnap = await getDoc(doc(db, "tournaments", id));
+      const [docSnap, teamsSnap] = await Promise.all([
+        getDoc(doc(db, "tournaments", id)),
+        getDocs(query(collection(db, "teams"), where("tournamentId", "==", id))),
+      ]);
+
       if (docSnap.exists()) {
         setTournament({ id: docSnap.id, ...docSnap.data() });
 
-        // Fetch teams
-        const teamsQ = query(
-          collection(db, "teams"),
-          where("tournamentId", "==", id),
-        );
-        const teamsSnap = await getDocs(teamsQ);
         const teamsData = teamsSnap.docs.map((d) => ({
           id: d.id,
           ...d.data(),
@@ -434,28 +596,28 @@ export default function TournamentDetail() {
 
         if (teamsData.length > 0) {
           const teamIds = teamsData.map((t) => t.id);
-          const playersQ = query(
-            collection(db, "players"),
-            where("teamId", "in", teamIds),
+          const chunks: string[][] = [];
+          for (let i = 0; i < teamIds.length; i += 10) {
+            chunks.push(teamIds.slice(i, i + 10));
+          }
+          const playerSnaps = await Promise.all(
+            chunks.map((chunk) =>
+              getDocs(query(collection(db, "players"), where("teamId", "in", chunk)))
+            )
           );
-          const playersSnap = await getDocs(playersQ);
-          const allPlayers = playersSnap.docs.map((d) => ({
-            id: d.id,
-            ...d.data(),
-          }));
+          const allPlayers: any[] = [];
+          playerSnaps.forEach((snap) => {
+            snap.docs.forEach((d) => allPlayers.push({ id: d.id, ...d.data() }));
+          });
 
           const teamsWithPlayers = teamsData.map((team) => ({
             ...team,
-            fullPlayers: allPlayers.filter(
-              (p) => (p as any).teamId === team.id,
-            ),
+            fullPlayers: allPlayers.filter((p) => p.teamId === team.id),
           }));
           setTeams(teamsWithPlayers);
         } else {
           setTeams(teamsData);
         }
-
-        // We will fetch matches via real-time listener in a separate useEffect
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.GET, `tournaments/${id}`);
@@ -529,19 +691,19 @@ export default function TournamentDetail() {
             className="text-white/20 group-hover:text-brand transition-colors"
           />
         </div>
-        <div className="text-center space-y-2">
-          <h2 className="text-2xl sm:text-3xl font-black uppercase text-white italic tracking-tighter">
-            Tournament Not Found
+        <div className="text-center space-y-2 px-4">
+          <h2 className="text-xl sm:text-2xl font-bold text-text-primary">
+            Tournament not found
           </h2>
-          <p className="text-text-dim text-[10px] font-bold uppercase tracking-[0.2em] max-w-[280px]">
+          <p className="text-text-secondary text-sm max-w-xs mx-auto">
             The league you are looking for does not exist or has been archived.
           </p>
         </div>
         <Link
           to="/dashboard"
-          className="px-8 py-4 bg-brand text-black rounded-2xl text-[10px] font-black uppercase tracking-widest hover:bg-white transition-all active:scale-95 shadow-lg shadow-brand/20"
+          className="inline-flex items-center justify-center min-h-[44px] px-6 bg-brand text-black rounded-lg text-sm font-semibold hover:bg-brand-hover transition-colors"
         >
-          Return to Dashboard
+          Return to dashboard
         </Link>
       </div>
     );
@@ -607,6 +769,7 @@ export default function TournamentDetail() {
           return;
         }
       }
+      const { exportTournamentToSheets } = await importWithRetry(() => import("@/src/lib/exportToSheets"));
       const url = await exportTournamentToSheets(id, token);
       window.open(url, "_blank");
     } catch (err) {
@@ -621,6 +784,7 @@ export default function TournamentDetail() {
     try {
       if (!id) return;
       setIsExportingPDF(true);
+      const { exportTournamentToPDF } = await importWithRetry(() => import("@/src/lib/exportToPdf"));
       await exportTournamentToPDF(id);
     } catch (err) {
       console.error("PDF Export failed:", err);
@@ -634,226 +798,227 @@ export default function TournamentDetail() {
   const isScorer = isOrganizer || userRole === 'scorer' || tournament?.scorers?.includes(user?.uid);
 
   return (
-    <div className="w-full space-y-6 sm:space-y-8 md:space-y-12 px-2 sm:px-6 lg:px-8 pt-16 md:pt-24 pb-8 md:pb-12">
+    <div className="max-w-7xl mx-auto px-4 md:px-6 pt-5 md:pt-7 pb-12 space-y-6">
       {cropTournamentLogo && (
-        <ImageCropper
-          imageSrc={cropTournamentLogo}
-          onCropCompleteAction={handleApplyLogoCrop}
-          onCancel={() => setCropTournamentLogo(null)}
-          aspectRatio={1}
-        />
+        <Suspense fallback={<Loading label="Loading cropper..." />}>
+          <ImageCropper
+            imageSrc={cropTournamentLogo}
+            onCropCompleteAction={handleApplyLogoCrop}
+            onCancel={() => setCropTournamentLogo(null)}
+            aspectRatio={1}
+          />
+        </Suspense>
+      )}
+      {cropSettingsLogo && (
+        <Suspense fallback={<Loading label="Loading cropper..." />}>
+          <ImageCropper
+            imageSrc={cropSettingsLogo}
+            onCropCompleteAction={handleApplySettingsLogoCrop}
+            onCancel={() => setCropSettingsLogo(null)}
+            aspectRatio={1}
+          />
+        </Suspense>
       )}
       {cropNewTeamLogo && (
-        <ImageCropper
-          imageSrc={cropNewTeamLogo}
-          onCropCompleteAction={handleApplyNewTeamLogoCrop}
-          onCancel={() => setCropNewTeamLogo(null)}
-          aspectRatio={1}
-        />
+        <Suspense fallback={<Loading label="Loading cropper..." />}>
+          <ImageCropper
+            imageSrc={cropNewTeamLogo}
+            onCropCompleteAction={handleApplyNewTeamLogoCrop}
+            onCancel={() => setCropNewTeamLogo(null)}
+            aspectRatio={1}
+          />
+        </Suspense>
       )}
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-3">
         <Link
           to="/dashboard"
-          className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-[0.3em] text-text-dim hover:text-brand transition-all group"
+          className="min-h-[44px] inline-flex items-center gap-2 text-sm font-medium text-text-dim hover:text-text-primary transition-colors"
         >
-          <div className="w-6 h-6 rounded-lg bg-white/5 flex items-center justify-center group-hover:bg-brand group-hover:text-black transition-colors">
-            <ArrowLeft size={12} />
-          </div>
-          Back to Arena
+          <ArrowLeft size={16} aria-hidden="true" />
+          Back
         </Link>
-        <div className="flex items-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-brand animate-pulse" />
-          <span className="text-[9px] font-black uppercase tracking-widest text-brand italic">
-            Live Tournament
-          </span>
-        </div>
+        <StatusBadge status={tournament.status} />
       </div>
 
-      <header className="relative">
-        <div className="absolute -top-24 -left-24 w-64 h-64 bg-brand/5 blur-[100px] rounded-full pointer-events-none" />
-        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 sm:gap-8 relative z-10">
-          <div className="flex flex-col sm:flex-row sm:items-center gap-6 sm:gap-8 w-full max-w-full">
-            {/* Elegant Tournament Logo upload & display */}
-            <div className="relative group/logo flex-shrink-0 w-24 h-24 sm:w-28 sm:h-28 rounded-3xl bg-white/5 border border-white/10 flex items-center justify-center overflow-hidden shadow-2xl backdrop-blur-md">
-              {tournament.logoUrl ? (
-                <img
-                  src={tournament.logoUrl}
-                  alt="Tournament Logo"
-                  className="w-full h-full object-cover"
-                  referrerPolicy="no-referrer"
+      <header className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-5 min-w-0">
+          <div className="relative group/logo shrink-0 w-20 h-20 sm:w-24 sm:h-24 rounded-xl bg-bg-secondary border border-border-main flex items-center justify-center overflow-hidden">
+            {tournament.logoUrl ? (
+              <img
+                src={tournament.logoUrl}
+                alt={tournament.name || "Tournament logo"}
+                width={96}
+                height={96}
+                loading="lazy"
+                className="w-full h-full object-cover"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <Trophy size={30} className="text-text-dim" aria-hidden="true" />
+            )}
+
+            {isOrganizer && (
+              <label
+                aria-label={tournament.logoUrl ? "Update tournament logo" : "Upload tournament logo"}
+                className="absolute inset-0 bg-black/75 opacity-0 group-hover/logo:opacity-100 focus-within:opacity-100 transition-opacity flex flex-col items-center justify-center cursor-pointer text-brand text-center select-none"
+              >
+                <Camera size={20} className="mb-1" aria-hidden="true" />
+                <span className="text-xs font-medium leading-none">
+                  {tournament.logoUrl ? "Update" : "Upload"}
+                </span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (file) {
+                      await handleTournamentLogoSelect(file);
+                    }
+                  }}
                 />
-              ) : (
-                <div className="flex flex-col items-center justify-center text-text-dim text-center p-3">
-                  <Trophy size={32} className="text-white/20 mb-1" />
-                  <span className="text-[8px] font-black uppercase tracking-widest text-white/30 leading-none">No Logo</span>
-                </div>
-              )}
+              </label>
+            )}
 
-              {/* Hover overlay for Organizer to change the logo */}
-              {isOrganizer && (
-                <label className="absolute inset-0 bg-black/75 opacity-0 group-hover/logo:opacity-100 transition-all duration-200 flex flex-col items-center justify-center cursor-pointer text-brand text-center select-none">
-                  <Camera size={22} className="mb-1" />
-                  <span className="text-[8px] font-black uppercase tracking-widest leading-none">
-                    {tournament.logoUrl ? "Update" : "Upload"}
-                  </span>
-                  <span className="text-[6px] text-white/40 uppercase mt-1 leading-none">Logo</span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={async (e) => {
-                      const file = e.target.files?.[0];
-                      if (file) {
-                        await handleTournamentLogoSelect(file);
-                      }
-                    }}
-                  />
-                </label>
-              )}
-
-              {/* Loader indicator when uploading */}
-              {uploadingLogo && (
-                <div className="absolute inset-0 bg-black/80 flex items-center justify-center">
-                  <div className="w-5 h-5 border-2 border-brand border-t-transparent rounded-full animate-spin" />
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-4 flex-1 min-w-0">
-              <div className="flex flex-wrap items-center gap-3 sm:gap-4">
-                <h1 className="text-[36px] sm:text-[44px] md:text-[50px] leading-none font-black uppercase tracking-tighter text-white italic break-words max-w-full">
-                  {tournament.name}
-                </h1>
-                <div className="flex items-center gap-2 px-3 sm:px-4 py-1.5 sm:py-2 bg-white/5 border border-white/10 rounded-2xl backdrop-blur-md">
-                  <div
-                    className={`w-2 h-2 rounded-full ${tournament.status === "ongoing" ? "bg-brand" : "bg-text-dim"}`}
-                  />
-                  <span className="text-[9px] sm:text-[10px] font-black uppercase italic text-white tracking-widest">
-                    {tournament.status}
-                  </span>
-                </div>
+            {uploadingLogo && (
+              <div className="absolute inset-0 bg-black/80 flex items-center justify-center">
+                <div className="w-5 h-5 border-2 border-brand border-t-transparent rounded-full animate-spin" />
               </div>
-              <div className="flex flex-wrap items-center gap-4 text-text-dim font-bold text-[10px] uppercase tracking-[0.2em] italic">
-                <div className="flex items-center gap-2 p-1 px-3 bg-white/5 rounded-lg border border-white/5">
-                  <Activity size={12} className="text-brand" />
-                  {tournament.location}
-                </div>
-                <div className="flex items-center gap-2 p-1 px-3 bg-white/5 rounded-lg border border-white/5">
-                  <User size={12} className="text-brand" />
-                  Organizer: {tournament.organizerName}
-                </div>
-                <div className="flex items-center gap-2 p-1 px-3 bg-white/5 rounded-lg border border-white/5">
-                  <Plus size={12} className="text-brand" />
-                  {tournament.oversPerMatch} Overs
-                </div>
-              </div>
-            </div>
+            )}
           </div>
 
-          {isOrganizer && (
-            <div className="flex flex-wrap gap-2 sm:gap-3">
-              <div className="flex p-1 sm:p-2 bg-white/5 border border-white/5 rounded-2xl backdrop-blur-xl">
-                <button
-                  onClick={() => setShowSettingsModal(true)}
-                  title="Tournament Settings"
-                  className="p-2 sm:p-3 text-text-dim hover:text-white hover:bg-white/5 rounded-xl transition-all"
-                >
-                  <Settings className="w-4 h-4 sm:w-5 sm:h-5" />
-                </button>
-                <div className="w-[1px] h-full bg-white/5 mx-1 sm:mx-2" />
-                {isOrganizer && (
-                  <>
-                    <button
-                      onClick={handleExportToPDF}
-                      disabled={isExportingPDF}
-                      title="Export to PDF"
-                      className="p-2 sm:p-3 text-red-400 hover:bg-red-400/10 rounded-xl transition-all disabled:opacity-50 flex items-center justify-center gap-1.5 sm:gap-2"
-                    >
-                      <FileDown className="w-4 h-4 sm:w-5 sm:h-5" />
-                      <span className="hidden md:inline text-[9px] sm:text-[10px] uppercase font-bold tracking-widest">
-                        PDF
-                      </span>
-                    </button>
-                    <button
-                      onClick={handleExportToSheets}
-                      disabled={isExporting}
-                      title="Export to Google Sheets"
-                      className="p-2 sm:p-3 text-emerald-400 hover:bg-emerald-400/10 rounded-xl transition-all disabled:opacity-50 flex items-center justify-center gap-1.5 sm:gap-2"
-                    >
-                      <FileSpreadsheet className="w-4 h-4 sm:w-5 sm:h-5" />
-                      <span className="hidden md:inline text-[9px] sm:text-[10px] uppercase font-bold tracking-widest">
-                        Sheets
-                      </span>
-                    </button>
-                    <div className="w-[1px] h-full bg-white/5 mx-1 sm:mx-2" />
-                  </>
-                )}
-                <button
-                  onClick={handleCopyLink}
-                  title="Copy Scorer Joining Link"
-                  className="p-2 sm:p-3 text-text-dim hover:text-brand transition-all"
-                >
-                  {copiedLink ? (
-                    <Check className="w-4 h-4 sm:w-5 sm:h-5 text-brand" />
-                  ) : (
-                    <Link2 className="w-4 h-4 sm:w-5 sm:h-5" />
-                  )}
-                </button>
-                <div className="w-[1px] h-full bg-white/5 mx-1 sm:mx-2 hidden sm:block" />
-                <button
-                  onClick={handleWhatsAppShare}
-                  title="Share Scorer Link on WhatsApp"
-                  className="p-2 sm:p-3 text-[#25D366] hover:bg-[#25D366]/5 rounded-xl transition-all"
-                >
-                  <Share2 className="w-4 h-4 sm:w-5 sm:h-5" />
-                </button>
-              </div>
+          <div className="space-y-2 min-w-0">
+            <h1 className="text-2xl sm:text-3xl md:text-4xl font-bold tracking-tight text-text-primary break-words">
+              {tournament.name}
+            </h1>
+            <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm text-text-dim">
+              {tournament.location && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-bg-secondary rounded-md border border-border-main">
+                  <MapPin size={13} aria-hidden="true" />
+                  {tournament.location}
+                </span>
+              )}
+              {tournament.organizerName && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-bg-secondary rounded-md border border-border-main">
+                  <User size={13} aria-hidden="true" />
+                  {tournament.organizerName}
+                </span>
+              )}
+              {tournament.oversPerMatch && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-bg-secondary rounded-md border border-border-main tabular-nums">
+                  {formatOversLabel(tournament.oversPerMatch)}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {isOrganizer && (
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center p-1 bg-bg-secondary border border-border-main rounded-lg">
               <button
-                onClick={() => setShowTeamModal(true)}
-                className="bg-brand text-black px-6 py-4 sm:px-10 sm:py-5 rounded-2xl font-black uppercase italic tracking-widest text-[10px] sm:text-[11px] flex items-center gap-2 sm:gap-3 hover:bg-white transition-all transform hover:scale-[1.02] active:scale-[0.98] shadow-2xl shadow-brand/30"
+                type="button"
+                onClick={openSettingsModal}
+                aria-label="Tournament settings"
+                title="Tournament settings"
+                className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center text-text-dim hover:text-text-primary hover:bg-bg-surface rounded-md transition-colors"
               >
-                <Plus className="w-4 h-4 sm:w-[18px] sm:h-[18px]" strokeWidth={4} /> Register Team
+                <Settings className="w-4.5 h-4.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={handleExportToPDF}
+                disabled={isExportingPDF}
+                aria-label="Export to PDF"
+                title="Export to PDF"
+                className="min-h-[40px] px-2.5 text-text-secondary hover:text-red-300 hover:bg-bg-surface rounded-md transition-colors disabled:opacity-50 inline-flex items-center gap-1.5 text-xs font-medium"
+              >
+                <FileDown className="w-4.5 h-4.5" aria-hidden="true" />
+                <span className="hidden sm:inline">PDF</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportToSheets}
+                disabled={isExporting}
+                aria-label="Export to Google Sheets"
+                title="Export to Google Sheets"
+                className="min-h-[40px] px-2.5 text-text-secondary hover:text-emerald-300 hover:bg-bg-surface rounded-md transition-colors disabled:opacity-50 inline-flex items-center gap-1.5 text-xs font-medium"
+              >
+                <FileSpreadsheet className="w-4.5 h-4.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Sheets</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleCopyLink}
+                aria-label="Copy scorer joining link"
+                title="Copy scorer joining link"
+                className="w-10 h-10 inline-flex items-center justify-center text-text-dim hover:text-brand hover:bg-bg-surface rounded-md transition-colors"
+              >
+                {copiedLink ? (
+                  <Check className="w-4.5 h-4.5 text-brand" aria-hidden="true" />
+                ) : (
+                  <Link2 className="w-4.5 h-4.5" aria-hidden="true" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={handleWhatsAppShare}
+                aria-label="Share scorer link on WhatsApp"
+                title="Share scorer link on WhatsApp"
+                className="w-10 h-10 inline-flex items-center justify-center text-emerald-400 hover:bg-bg-surface rounded-md transition-colors"
+              >
+                <Share2 className="w-4.5 h-4.5" aria-hidden="true" />
               </button>
             </div>
-          )}
-        </div>
+            {tournament.status !== "completed" && (
+              <button
+                type="button"
+                onClick={() => setShowTeamModal(true)}
+                className="min-h-[44px] bg-brand hover:bg-brand-hover text-black px-5 rounded-lg text-sm font-semibold inline-flex items-center gap-2 transition-colors"
+              >
+                <Plus className="w-4 h-4" aria-hidden="true" />
+                Register team
+              </button>
+            )}
+          </div>
+        )}
       </header>
 
       {/* Tabs */}
-      <div className="flex gap-4 sm:gap-6 md:gap-12 overflow-x-auto pb-2 sm:pb-4 no-scrollbar border-b border-white/5 px-4 sm:px-2 -mx-4 sm:mx-0">
+      <div className="flex gap-1 sm:gap-2 overflow-x-auto no-scrollbar border-b border-border-main -mx-4 px-4 md:mx-0 md:px-0">
         <TabButton
           active={activeTab === "standings"}
           onClick={() => setActiveTab("standings")}
-          icon={<BarChart2 size={16} />}
-          label="Leaderboard"
+          icon={<BarChart2 size={16} aria-hidden="true" />}
+          label="Standings"
         />
         <TabButton
           active={activeTab === "info"}
           onClick={() => setActiveTab("info")}
-          icon={<Info size={16} />}
-          label="Intelligence"
+          icon={<Info size={16} aria-hidden="true" />}
+          label="Overview"
         />
         <TabButton
           active={activeTab === "teams"}
           onClick={() => setActiveTab("teams")}
-          icon={<Users size={16} />}
-          label="Operational Units"
+          icon={<Users size={16} aria-hidden="true" />}
+          label="Teams"
         />
         <TabButton
           active={activeTab === "matches"}
           onClick={() => setActiveTab("matches")}
-          icon={<Calendar size={16} />}
-          label="War Room"
+          icon={<Calendar size={16} aria-hidden="true" />}
+          label="Matches"
         />
         <TabButton
           active={activeTab === ("analytics" as any)}
           onClick={() => setActiveTab("analytics" as any)}
-          icon={<Award size={16} />}
-          label="Analytics & Caps"
+          icon={<Award size={16} aria-hidden="true" />}
+          label="Stats & Awards"
         />
       </div>
 
-      <div className="py-8">
+      <div className="pt-2 pb-6">
         {activeTab === "standings" && (
           <StandingsSection teams={mappedTeams} matches={matches} />
         )}
@@ -866,6 +1031,7 @@ export default function TournamentDetail() {
         {activeTab === "teams" && (
           <TeamsSection
             teams={mappedTeams}
+            usersMap={usersMap}
             isOrganizer={isOrganizer}
             onAddPlayer={fetchTournamentData}
             onAddTeam={() => setShowTeamModal(true)}
@@ -891,47 +1057,53 @@ export default function TournamentDetail() {
 
       {/* Join Request Confirmation Modal */}
       {joinConfirmation && (
-        <div 
+        <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
           onClick={() => setJoinConfirmation(null)}
         >
           <motion.div
-            initial={{ opacity: 0, scale: 0.9 }}
+            initial={{ opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
+            transition={{ duration: 0.16 }}
             onClick={(e) => e.stopPropagation()}
-            className="bg-bg-secondary border border-white/10 rounded-3xl p-8 w-full max-w-md shadow-2xl relative"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Join team request"
+            className="bg-bg-secondary border border-border-strong rounded-2xl p-5 sm:p-6 w-full max-w-md max-h-[90dvh] overflow-y-auto shadow-2xl relative"
           >
-            <button 
+            <button
+              type="button"
               onClick={() => setJoinConfirmation(null)}
-              className="absolute top-6 right-6 p-2 bg-white/5 hover:bg-white/10 rounded-xl text-text-dim hover:text-white transition-all"
+              aria-label="Close modal"
+              className="absolute top-4 right-4 w-11 h-11 flex items-center justify-center rounded-lg text-text-dim hover:text-text-primary hover:bg-bg-surface transition-colors"
             >
               <X size={20} />
             </button>
-            <h2 className="text-xl sm:text-2xl font-black uppercase mb-4 tracking-tighter text-brand italic">
-              Join Team Request
+            <h2 className="text-xl font-bold mb-3 pr-10 text-text-primary">
+              Join team request
             </h2>
-            <div className="space-y-4">
-              <p className="text-sm text-text-dim leading-relaxed">
-                You have been shared a link to join <span className="text-brand font-bold">{joinConfirmation.teamName}</span> in <span className="text-white font-bold">{tournament?.name || "this tournament"}</span>.
+            <div className="space-y-3 text-sm text-text-secondary">
+              <p className="leading-relaxed">
+                You have been invited to join <span className="text-amber-300 font-semibold">{joinConfirmation.teamName}</span> in <span className="text-text-primary font-semibold">{tournament?.name || "this tournament"}</span>.
               </p>
-              <p className="text-xs text-text-dim/80">
-                Confirming this request will notify the tournament organizer of your interest to join this team.
+              <p className="text-xs text-text-dim">
+                Confirming this request will notify the tournament organizer for approval.
               </p>
             </div>
-            <div className="flex gap-4 mt-6">
+            <div className="flex flex-col-reverse sm:flex-row gap-3 mt-6">
               <button
                 type="button"
                 onClick={() => setJoinConfirmation(null)}
-                className="flex-1 px-4 py-3 bg-white/5 text-white rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-white/10 transition-all border border-white/10"
+                className="flex-1 min-h-[44px] px-4 bg-bg-surface text-text-primary rounded-lg text-sm font-semibold hover:bg-border-strong transition-colors border border-border-main"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleConfirmJoinLink}
-                className="flex-1 px-4 py-3 bg-brand text-black rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-white transition-all shadow-lg shadow-brand/20"
+                className="flex-1 min-h-[44px] px-4 bg-brand text-black rounded-lg text-sm font-semibold hover:bg-brand-hover transition-colors"
               >
-                Request to Join
+                Request to join
               </button>
             </div>
           </motion.div>
@@ -940,47 +1112,53 @@ export default function TournamentDetail() {
 
       {/* Scorer Join Confirmation Modal */}
       {showScorerJoinConfirmation && (
-        <div 
+        <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
           onClick={() => setShowScorerJoinConfirmation(false)}
         >
           <motion.div
-            initial={{ opacity: 0, scale: 0.9 }}
+            initial={{ opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
+            transition={{ duration: 0.16 }}
             onClick={(e) => e.stopPropagation()}
-            className="bg-bg-secondary border border-white/10 rounded-3xl p-8 w-full max-w-md shadow-2xl relative"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Join as match scorer"
+            className="bg-bg-secondary border border-border-strong rounded-2xl p-5 sm:p-6 w-full max-w-md max-h-[90dvh] overflow-y-auto shadow-2xl relative"
           >
-            <button 
+            <button
+              type="button"
               onClick={() => setShowScorerJoinConfirmation(false)}
-              className="absolute top-6 right-6 p-2 bg-white/5 hover:bg-white/10 rounded-xl text-text-dim hover:text-white transition-all"
+              aria-label="Close modal"
+              className="absolute top-4 right-4 w-11 h-11 flex items-center justify-center rounded-lg text-text-dim hover:text-text-primary hover:bg-bg-surface transition-colors"
             >
               <X size={20} />
             </button>
-            <h2 className="text-xl sm:text-2xl font-black uppercase mb-4 tracking-tighter text-brand italic">
-              Join as Match Scorer
+            <h2 className="text-xl font-bold mb-3 pr-10 text-text-primary">
+              Join as match scorer
             </h2>
-            <div className="space-y-4">
-              <p className="text-sm text-text-dim leading-relaxed">
-                You have been invited to join <span className="text-brand font-bold">{tournament?.name}</span> as a Match Scorer.
+            <div className="space-y-3 text-sm text-text-secondary">
+              <p className="leading-relaxed">
+                You have been invited to join <span className="text-amber-300 font-semibold">{tournament?.name}</span> as a match scorer.
               </p>
-              <p className="text-xs text-text-dim/80">
-                By joining, you will have permission to manage scores, update match statuses, and record stats for this tournament.
+              <p className="text-xs text-text-dim">
+                You will be able to score live matches, update match statuses, and record stats for this tournament.
               </p>
             </div>
-            <div className="flex gap-4 mt-6">
+            <div className="flex flex-col-reverse sm:flex-row gap-3 mt-6">
               <button
                 type="button"
                 onClick={() => setShowScorerJoinConfirmation(false)}
-                className="flex-1 px-4 py-3 bg-white/5 text-white rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-white/10 transition-all border border-white/10"
+                className="flex-1 min-h-[44px] px-4 bg-bg-surface text-text-primary rounded-lg text-sm font-semibold hover:bg-border-strong transition-colors border border-border-main"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleConfirmScorerJoin}
-                className="flex-1 px-4 py-3 bg-brand text-black rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-white transition-all shadow-lg shadow-brand/20"
+                className="flex-1 min-h-[44px] px-4 bg-brand text-black rounded-lg text-sm font-semibold hover:bg-brand-hover transition-colors"
               >
-                Accept Invite
+                Accept invite
               </button>
             </div>
           </motion.div>
@@ -989,152 +1167,190 @@ export default function TournamentDetail() {
 
       {/* Add Team Modal */}
       {showTeamModal && (
-        <div 
+        <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
           onClick={() => setShowTeamModal(false)}
         >
           <motion.div
-            initial={{ opacity: 0, scale: 0.9 }}
+            initial={{ opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
+            transition={{ duration: 0.16 }}
             onClick={(e) => e.stopPropagation()}
-            className="bg-bg-secondary border border-white/10 rounded-3xl p-8 w-full max-w-md shadow-2xl relative"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Register new team"
+            className="bg-bg-secondary border border-border-strong rounded-2xl w-full max-w-md max-h-[90dvh] flex flex-col shadow-2xl overflow-hidden"
           >
-            <button 
-              onClick={() => setShowTeamModal(false)}
-              className="absolute top-6 right-6 p-2 bg-white/5 hover:bg-white/10 rounded-xl text-text-dim hover:text-white transition-all"
-            >
-              <X size={20} />
-            </button>
-            <h2 className="text-xl sm:text-2xl font-black uppercase mb-6 tracking-tighter text-white italic">
-              Register New Team
-            </h2>
-            <form onSubmit={handleAddTeam} className="space-y-4">
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                  Team Name
-                </label>
-                <input
-                  type="text"
-                  value={newTeamName}
-                  onChange={(e) => setNewTeamName(e.target.value)}
-                  className="w-full px-4 py-3 bg-white/5 border border-white/5 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand"
-                  placeholder="e.g. Royal Challengers"
-                  required
-                />
-              </div>
-
-              <div className="grid grid-cols-3 gap-4">
-                <div className="col-span-1 space-y-2">
-                  <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                    Abbr.
+            <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-border-main shrink-0">
+              <h2 className="text-lg font-bold text-text-primary">
+                Register new team
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowTeamModal(false)}
+                aria-label="Close modal"
+                className="w-11 h-11 -mr-2 flex items-center justify-center rounded-lg text-text-dim hover:text-text-primary hover:bg-bg-surface transition-colors"
+              >
+                <X size={20} />
+              </button>
+            </div>
+            <form onSubmit={handleAddTeam} className="flex flex-col flex-1 min-h-0">
+              <div className="overflow-y-auto px-5 sm:px-6 py-4 space-y-4">
+                <div className="space-y-1.5">
+                  <label htmlFor="new-team-name" className="block text-xs font-medium text-text-secondary">
+                    Team name
                   </label>
                   <input
+                    id="new-team-name"
                     type="text"
-                    value={newTeamShortName}
-                    onChange={(e) => setNewTeamShortName(e.target.value.toUpperCase().slice(0, 5))}
-                    className="w-full px-4 py-3 bg-white/5 border border-white/5 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand text-center"
-                    placeholder="RCB"
+                    value={newTeamName}
+                    onChange={(e) => setNewTeamName(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand"
+                    placeholder="e.g. Royal Challengers"
+                    required
                   />
                 </div>
-                <div className="col-span-2 space-y-2">
-                  <div className="flex items-center justify-between px-2">
-                    <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim">
-                      Team Logo
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div className="space-y-1.5">
+                    <label htmlFor="new-team-abbr" className="block text-xs font-medium text-text-secondary">
+                      Abbreviation
                     </label>
-                    <label className="text-[10px] font-black uppercase tracking-wider text-brand flex items-center gap-1 cursor-pointer hover:underline">
-                      <Camera size={12} />
-                      {uploadingNewTeamLogo ? "Uploading..." : "Upload File"}
-                      <input
-                        type="file"
-                        className="hidden"
-                        accept="image/*"
-                        disabled={uploadingNewTeamLogo}
-                        onChange={async (e) => {
-                          const file = e.target.files?.[0];
-                          if (file) {
-                            try {
-                              const compressedSrc = await compressAndResizeFile(file, 800, 0.85);
-                              setCropNewTeamLogo(compressedSrc);
-                            } catch (err) {
-                              const reader = new FileReader();
-                              reader.onload = (event) => {
-                                setCropNewTeamLogo(event.target?.result as string);
-                              };
-                              reader.readAsDataURL(file);
-                            }
-                          }
-                        }}
-                      />
-                    </label>
-                  </div>
-                  <div className="relative">
                     <input
-                      type="url"
-                      value={newTeamLogoUrl}
-                      onChange={(e) => setNewTeamLogoUrl(e.target.value)}
-                      className="w-full pl-4 pr-12 py-3 bg-white/5 border border-white/5 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand text-xs"
-                      placeholder="Or enter logo URL..."
+                      id="new-team-abbr"
+                      type="text"
+                      value={newTeamShortName}
+                      onChange={(e) => setNewTeamShortName(e.target.value.slice(0, 5))}
+                      className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand text-center"
+                      placeholder="RCB"
                     />
-                    {newTeamLogoUrl && (
-                      <div className="absolute right-2 top-1.5 w-9 h-9 rounded-lg overflow-hidden border border-white/10 shadow bg-white/5">
-                        <img 
-                          src={newTeamLogoUrl} 
-                          alt="Preview" 
-                          className="w-full h-full object-cover" 
-                          referrerPolicy="no-referrer"
+                  </div>
+                  <div className="sm:col-span-2 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="new-team-logo" className="text-xs font-medium text-text-secondary">
+                        Team logo
+                      </label>
+                      <label className="text-xs font-semibold text-brand inline-flex items-center gap-1 cursor-pointer hover:underline">
+                        <Camera size={13} aria-hidden="true" />
+                        {uploadingNewTeamLogo ? "Uploading..." : "Upload"}
+                        <input
+                          type="file"
+                          className="hidden"
+                          accept="image/*"
+                          disabled={uploadingNewTeamLogo}
+                          onChange={async (e) => {
+                            const file = e.target.files?.[0];
+                            if (file) {
+                              try {
+                                const compressedSrc = await compressAndResizeFile(file, 800, 0.85);
+                                setCropNewTeamLogo(compressedSrc);
+                              } catch (err) {
+                                const reader = new FileReader();
+                                reader.onload = (event) => {
+                                  setCropNewTeamLogo(event.target?.result as string);
+                                };
+                                reader.readAsDataURL(file);
+                              }
+                            }
+                          }}
                         />
+                      </label>
+                    </div>
+                    {isUploadedImageDataUrl(newTeamLogoUrl) ? (
+                      <div className="min-h-[44px] px-3 bg-bg-elevated border border-border-strong rounded-lg flex items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <img
+                            src={newTeamLogoUrl}
+                            alt="Team logo preview"
+                            width={32}
+                            height={32}
+                            className="w-8 h-8 rounded-md object-cover border border-border-main bg-bg-surface shrink-0"
+                          />
+                          <span className="text-sm text-text-primary truncate">Uploaded image</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setNewTeamLogoUrl("")}
+                          className="text-xs font-medium text-text-secondary hover:text-red-300 transition-colors shrink-0"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="relative">
+                        <input
+                          id="new-team-logo"
+                          type="url"
+                          value={newTeamLogoUrl}
+                          onChange={(e) => setNewTeamLogoUrl(e.target.value)}
+                          className="w-full min-h-[44px] pl-3.5 pr-12 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand"
+                          placeholder="https://..."
+                        />
+                        {newTeamLogoUrl && (
+                          <div className="absolute right-1.5 top-1.5 w-8 h-8 rounded-md overflow-hidden border border-border-main bg-bg-surface">
+                            <img
+                              src={newTeamLogoUrl}
+                              alt="Team logo preview"
+                              width={32}
+                              height={32}
+                              className="w-full h-full object-cover"
+                              referrerPolicy="no-referrer"
+                            />
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
                 </div>
-              </div>
 
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2 block">
-                  Primary Brand Color
-                </label>
-                <div className="flex flex-wrap gap-2.5 px-2">
-                  {[
-                    "#98D22C", // Brand Lime
-                    "#3B82F6", // Blue
-                    "#EF4444", // Red
-                    "#F59E0B", // Amber
-                    "#10B981", // Emerald
-                    "#EC4899", // Pink
-                    "#8B5CF6", // Violet
-                    "#14B8A6", // Teal
-                  ].map((color) => (
-                    <button
-                      key={color}
-                      type="button"
-                      onClick={() => setNewTeamColor(color)}
-                      className={`w-7 h-7 rounded-full border-2 transition-all ${
-                        newTeamColor === color
-                          ? "scale-110 border-white"
-                          : "border-transparent hover:scale-105"
-                      }`}
-                      style={{ backgroundColor: color }}
-                      title={color}
-                    />
-                  ))}
+                <div className="space-y-2">
+                  <label className="block text-xs font-medium text-text-secondary">
+                    Primary color
+                  </label>
+                  <div className="flex flex-wrap gap-2.5">
+                    {[
+                      "#98D22C",
+                      "#3B82F6",
+                      "#EF4444",
+                      "#F59E0B",
+                      "#10B981",
+                      "#EC4899",
+                      "#8B5CF6",
+                      "#14B8A6",
+                    ].map((color) => (
+                      <button
+                        key={color}
+                        type="button"
+                        aria-label={`Select color ${color}`}
+                        onClick={() => setNewTeamColor(color)}
+                        className={`w-9 h-9 rounded-full border-2 transition-transform ${
+                          newTeamColor === color
+                            ? "scale-110 border-white"
+                            : "border-transparent hover:scale-105"
+                        }`}
+                        style={{ backgroundColor: color }}
+                        title={color}
+                      />
+                    ))}
+                  </div>
                 </div>
               </div>
 
-              <div className="flex gap-4 pt-4">
+              <div className="flex flex-col-reverse sm:flex-row gap-3 px-5 sm:px-6 py-4 border-t border-border-main bg-bg-secondary shrink-0 pb-safe">
                 <button
                   type="button"
                   onClick={() => setShowTeamModal(false)}
                   disabled={isAddingTeam}
-                  className="flex-1 py-3 border border-white/10 rounded-xl font-bold uppercase text-[10px] tracking-widest text-white hover:bg-white/5 disabled:opacity-50 transition-colors"
+                  className="flex-1 min-h-[44px] border border-border-strong rounded-lg font-semibold text-sm text-text-primary hover:bg-bg-surface disabled:opacity-50 transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={isAddingTeam}
-                  className="flex-1 py-3 bg-brand text-black rounded-xl font-bold uppercase text-[10px] tracking-widest hover:bg-white disabled:opacity-50 transition-colors"
+                  className="flex-1 min-h-[44px] bg-brand text-black rounded-lg font-semibold text-sm hover:bg-brand-hover disabled:opacity-50 transition-colors"
                 >
-                  {isAddingTeam ? "Registering..." : "Register"}
+                  {isAddingTeam ? "Registering..." : "Register team"}
                 </button>
               </div>
             </form>
@@ -1142,111 +1358,312 @@ export default function TournamentDetail() {
         </div>
       )}
 
-      {/* Empty Space preserved to keep formatting */}
-
       {/* Tournament Settings Modal */}
       <AnimatePresence>
         {showSettingsModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
+            onClick={() => !savingSettings && setShowSettingsModal(false)}
+          >
             <motion.div
-              initial={{ opacity: 0, scale: 0.9, y: 20 }}
+              initial={{ opacity: 0, scale: 0.96, y: 12 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.9, y: 20 }}
-              className="bg-bg-secondary border border-white/10 rounded-[2.5rem] p-8 w-full max-w-md shadow-2xl space-y-6"
+              exit={{ opacity: 0, scale: 0.96, y: 12 }}
+              transition={{ duration: 0.16 }}
+              onClick={(e) => e.stopPropagation()}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Tournament settings"
+              className="bg-bg-secondary border border-border-strong rounded-2xl w-full max-w-lg max-h-[90dvh] flex flex-col shadow-2xl overflow-hidden"
             >
-              <div className="flex items-center justify-between">
-                <h2 className="text-xl sm:text-2xl font-black uppercase italic text-white tracking-tight">
-                  Tournament Settings
-                </h2>
+              <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-border-main shrink-0">
+                <div>
+                  <h2 className="text-lg font-bold text-text-primary">
+                    Tournament settings
+                  </h2>
+                  <p className="text-xs text-text-dim mt-0.5">
+                    Update details, schedule, status, and visibility.
+                  </p>
+                </div>
                 <button
-                  onClick={() => setShowSettingsModal(false)}
-                  className="p-2 hover:bg-white/5 rounded-full transition-colors"
+                  type="button"
+                  onClick={() => !savingSettings && setShowSettingsModal(false)}
+                  aria-label="Close settings"
+                  disabled={savingSettings}
+                  className="w-11 h-11 -mr-2 flex items-center justify-center rounded-lg text-text-dim hover:text-text-primary hover:bg-bg-surface transition-colors disabled:opacity-50"
                 >
                   <X size={20} />
                 </button>
               </div>
 
-              <div className="space-y-4">
-                <div className="space-y-2">
-                  <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                    Status
-                  </label>
-                  <select
-                    value={tournament?.status}
-                    onChange={async (e) => {
-                      if (!id) return;
-                      await updateDoc(doc(db, "tournaments", id), {
-                        status: e.target.value,
-                      });
-                      fetchTournamentData();
-                    }}
-                    className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand appearance-none"
+              <form onSubmit={handleSaveSettings} className="flex flex-col flex-1 min-h-0">
+                <div className="overflow-y-auto px-5 sm:px-6 py-4 space-y-4">
+                  {settingsError && (
+                    <div
+                      role="alert"
+                      className="rounded-lg border border-red-500/40 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-200 flex items-start gap-2"
+                    >
+                      <AlertTriangle size={16} className="shrink-0 mt-0.5 text-red-300" aria-hidden="true" />
+                      <span>{settingsError}</span>
+                    </div>
+                  )}
+                  {settingsSuccess && (
+                    <div
+                      role="status"
+                      className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-200 flex items-start gap-2"
+                    >
+                      <Check size={16} className="shrink-0 mt-0.5 text-emerald-300" aria-hidden="true" />
+                      <span>{settingsSuccess}</span>
+                    </div>
+                  )}
+
+                  {/* Logo editor */}
+                  <div className="space-y-2">
+                    <label className="block text-xs font-medium text-text-secondary">
+                      Tournament logo
+                    </label>
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                      <div className="w-16 h-16 rounded-xl bg-bg-elevated border border-border-main flex items-center justify-center overflow-hidden shrink-0">
+                        {settingsForm.logoUrl ? (
+                          <img
+                            src={settingsForm.logoUrl}
+                            alt="Tournament logo preview"
+                            width={64}
+                            height={64}
+                            className="w-full h-full object-cover"
+                            referrerPolicy="no-referrer"
+                          />
+                        ) : (
+                          <Trophy size={24} className="text-text-dim" aria-hidden="true" />
+                        )}
+                      </div>
+                      <div className="flex-1 min-w-0 space-y-2">
+                        {isUploadedImageDataUrl(settingsForm.logoUrl) ? (
+                          <div className="min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg flex items-center text-sm text-text-primary">
+                            Uploaded image
+                          </div>
+                        ) : (
+                          <input
+                            type="url"
+                            value={settingsForm.logoUrl}
+                            onChange={(e) => {
+                              setSettingsForm((prev) => ({ ...prev, logoUrl: e.target.value }));
+                              setSettingsSuccess(null);
+                            }}
+                            placeholder="Paste logo URL or upload an image"
+                            aria-label="Tournament logo URL"
+                            className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand"
+                          />
+                        )}
+                        <div className="flex flex-wrap gap-2">
+                          <label className="min-h-[38px] px-3 rounded-lg bg-bg-surface border border-border-main text-xs font-semibold text-text-primary hover:bg-border-strong transition-colors inline-flex items-center gap-1.5 cursor-pointer">
+                            <Camera size={14} aria-hidden="true" />
+                            {uploadingSettingsLogo ? "Processing..." : "Upload logo"}
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              disabled={uploadingSettingsLogo || savingSettings}
+                              onChange={async (e) => {
+                                const file = e.target.files?.[0];
+                                e.target.value = "";
+                                if (file) await handleSettingsLogoSelect(file);
+                              }}
+                            />
+                          </label>
+                          {settingsForm.logoUrl && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSettingsForm((prev) => ({ ...prev, logoUrl: "" }));
+                                setSettingsSuccess(null);
+                              }}
+                              className="min-h-[38px] px-3 rounded-lg border border-border-main text-xs font-medium text-text-secondary hover:text-red-300 hover:border-red-500/40 transition-colors"
+                            >
+                              Remove logo
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Tournament name */}
+                  <div className="space-y-1.5">
+                    <label htmlFor="settings-name" className="block text-xs font-medium text-text-secondary">
+                      Tournament name
+                    </label>
+                    <input
+                      id="settings-name"
+                      type="text"
+                      maxLength={100}
+                      required
+                      value={settingsForm.name}
+                      onChange={(e) => {
+                        setSettingsForm((prev) => ({ ...prev, name: e.target.value }));
+                        setSettingsSuccess(null);
+                      }}
+                      className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand"
+                      placeholder="Enter tournament name"
+                    />
+                  </div>
+
+                  {/* Location */}
+                  <div className="space-y-1.5">
+                    <label htmlFor="settings-location" className="block text-xs font-medium text-text-secondary">
+                      Location
+                    </label>
+                    <input
+                      id="settings-location"
+                      type="text"
+                      maxLength={100}
+                      value={settingsForm.location}
+                      onChange={(e) => {
+                        setSettingsForm((prev) => ({ ...prev, location: e.target.value }));
+                        setSettingsSuccess(null);
+                      }}
+                      className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand"
+                      placeholder="City, venue, or stadium"
+                    />
+                  </div>
+
+                  {/* Dates */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label htmlFor="settings-start-date" className="block text-xs font-medium text-text-secondary">
+                        Start date
+                      </label>
+                      <input
+                        id="settings-start-date"
+                        type="date"
+                        value={settingsForm.startDate}
+                        onChange={(e) => {
+                          setSettingsForm((prev) => ({ ...prev, startDate: e.target.value }));
+                          setSettingsSuccess(null);
+                        }}
+                        className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label htmlFor="settings-end-date" className="block text-xs font-medium text-text-secondary">
+                        End date
+                      </label>
+                      <input
+                        id="settings-end-date"
+                        type="date"
+                        value={settingsForm.endDate}
+                        onChange={(e) => {
+                          setSettingsForm((prev) => ({ ...prev, endDate: e.target.value }));
+                          setSettingsSuccess(null);
+                        }}
+                        className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Status & Visibility */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label htmlFor="settings-status" className="block text-xs font-medium text-text-secondary">
+                        Status
+                      </label>
+                      <div className="relative">
+                        <select
+                          id="settings-status"
+                          value={settingsForm.status}
+                          onChange={(e) => {
+                            setSettingsForm((prev) => ({ ...prev, status: e.target.value }));
+                            setSettingsSuccess(null);
+                          }}
+                          className="w-full min-h-[44px] pl-3.5 pr-10 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand appearance-none cursor-pointer"
+                        >
+                          <option value="upcoming">Upcoming</option>
+                          <option value="ongoing">Ongoing (Live)</option>
+                          <option value="completed">Completed</option>
+                        </select>
+                        <ChevronDown
+                          size={16}
+                          className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary"
+                          aria-hidden="true"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="settings-visibility" className="block text-xs font-medium text-text-secondary">
+                        Visibility
+                      </label>
+                      <div className="relative">
+                        <select
+                          id="settings-visibility"
+                          value={settingsForm.isPublic ? "public" : "private"}
+                          onChange={(e) => {
+                            setSettingsForm((prev) => ({ ...prev, isPublic: e.target.value === "public" }));
+                            setSettingsSuccess(null);
+                          }}
+                          className="w-full min-h-[44px] pl-3.5 pr-10 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand appearance-none cursor-pointer"
+                        >
+                          <option value="public">Public (listed in gallery)</option>
+                          <option value="private">Private (link only)</option>
+                        </select>
+                        <ChevronDown
+                          size={16}
+                          className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary"
+                          aria-hidden="true"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Overs per match */}
+                  <div className="space-y-1.5">
+                    <label htmlFor="settings-overs" className="block text-xs font-medium text-text-secondary">
+                      Overs per match (default)
+                    </label>
+                    <input
+                      id="settings-overs"
+                      type="number"
+                      min={1}
+                      max={50}
+                      required
+                      value={settingsForm.oversPerMatch}
+                      onChange={(e) => {
+                        setSettingsForm((prev) => ({
+                          ...prev,
+                          oversPerMatch: e.target.value === "" ? 0 : Number(e.target.value),
+                        }));
+                        setSettingsSuccess(null);
+                      }}
+                      className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary tabular-nums outline-none focus:border-brand"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col-reverse sm:flex-row gap-3 px-5 sm:px-6 py-4 border-t border-border-main bg-bg-secondary shrink-0 pb-safe">
+                  <button
+                    type="button"
+                    onClick={() => setShowSettingsModal(false)}
+                    disabled={savingSettings}
+                    className="flex-1 min-h-[44px] px-4 rounded-lg border border-border-strong text-sm font-semibold text-text-primary hover:bg-bg-surface disabled:opacity-50 transition-colors"
                   >
-                    <option value="upcoming" className="bg-bg-secondary">
-                      Upcoming
-                    </option>
-                    <option value="ongoing" className="bg-bg-secondary">
-                      Ongoing
-                    </option>
-                    <option value="completed" className="bg-bg-secondary">
-                      Completed
-                    </option>
-                  </select>
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                    Visibility
-                  </label>
-                  <select
-                    value={tournament?.isPublic ? "public" : "private"}
-                    onChange={async (e) => {
-                      if (!id) return;
-                      await updateDoc(doc(db, "tournaments", id), {
-                        isPublic: e.target.value === "public",
-                      });
-                      fetchTournamentData();
-                    }}
-                    className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand appearance-none"
+                    Close
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingSettings || uploadingSettingsLogo}
+                    className="flex-1 min-h-[44px] px-4 bg-brand text-black rounded-lg text-sm font-semibold hover:bg-brand-hover disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2"
                   >
-                    <option value="public" className="bg-bg-secondary">
-                      Public (Featured in Gallery)
-                    </option>
-                    <option value="private" className="bg-bg-secondary">
-                      Private (Link Only)
-                    </option>
-                  </select>
+                    {savingSettings ? (
+                      <>
+                        <span className="w-4 h-4 border-2 border-black border-t-transparent rounded-full animate-spin" aria-hidden="true" />
+                        Saving...
+                      </>
+                    ) : (
+                      "Save changes"
+                    )}
+                  </button>
                 </div>
-
-                <div className="space-y-2">
-                  <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                    Overs Per Match (Global Default)
-                  </label>
-                  <input
-                    type="number"
-                    value={tournament?.oversPerMatch || 20}
-                    onChange={async (e) => {
-                      if (!id) return;
-                      await updateDoc(doc(db, "tournaments", id), {
-                        oversPerMatch: Number(e.target.value),
-                      });
-                      fetchTournamentData();
-                    }}
-                    className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand"
-                    min="1"
-                    max="50"
-                  />
-                </div>
-              </div>
-
-              <div className="pt-6 border-t border-white/5">
-                <button
-                  onClick={() => setShowSettingsModal(false)}
-                  className="w-full py-4 bg-brand text-black rounded-2xl font-black uppercase italic tracking-widest text-[10px] hover:bg-white transition-all shadow-lg shadow-brand/20"
-                >
-                  Save Changes
-                </button>
-              </div>
+              </form>
             </motion.div>
           </div>
         )}
@@ -1274,11 +1691,11 @@ function StatInput({
 }) {
   if (readOnly) {
     return (
-      <div className="space-y-1 bg-white/5 p-4 rounded-xl border border-white/5 flex flex-col justify-center">
-        <div className="text-[9px] font-bold uppercase tracking-widest text-text-dim">
+      <div className="space-y-1 bg-bg-elevated p-3.5 rounded-lg border border-border-main flex flex-col justify-center">
+        <div className="text-xs font-medium text-text-dim">
           {label}
         </div>
-        <div className="text-sm font-black italic text-white mt-1">
+        <div className="text-sm font-semibold text-text-primary tabular-nums mt-0.5">
           {value !== undefined && value !== "" ? value : "-"}
         </div>
       </div>
@@ -1286,8 +1703,8 @@ function StatInput({
   }
 
   return (
-    <div className="space-y-2">
-      <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
+    <div className="space-y-1.5">
+      <label className="block text-xs font-medium text-text-secondary">
         {label}
       </label>
       <input
@@ -1296,7 +1713,7 @@ function StatInput({
         value={value}
         onChange={(e) => onChange && onChange(e.target.value)}
         placeholder={placeholder}
-        className="w-full px-4 py-3 bg-white/5 border border-white/5 rounded-xl text-white outline-none transition-all text-xs font-mono focus:ring-2 focus:ring-brand"
+        className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-text-primary outline-none transition-colors text-sm tabular-nums focus:border-brand"
       />
     </div>
   );
@@ -1315,103 +1732,102 @@ function TabButton({
 }) {
   return (
     <button
+      type="button"
       onClick={onClick}
-      className={`px-4 py-3 sm:px-8 sm:py-4 flex items-center gap-1.5 sm:gap-2 text-[9px] sm:text-[10px] font-bold uppercase tracking-widest transition-all border-b-2 shrink-0 ${active ? "border-brand text-brand" : "border-transparent text-text-dim hover:text-white"}`}
+      className={`min-h-[44px] px-3 sm:px-4 py-2.5 flex items-center gap-2 text-sm font-medium transition-colors border-b-2 shrink-0 whitespace-nowrap ${
+        active
+          ? "border-brand text-text-primary"
+          : "border-transparent text-text-dim hover:text-text-primary"
+      }`}
     >
-      {icon} {label}
+      {icon}
+      <span>{label}</span>
     </button>
   );
 }
 
 function InfoSection({ tournament, stats }: { tournament: any; stats: any }) {
   return (
-    <motion.div
-      initial={{ opacity: 0, y: 20 }}
-      animate={{ opacity: 1, y: 0 }}
-      className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-8 lg:gap-10"
-    >
-      <div className="bg-bg-secondary border border-white/5 rounded-[2.5rem] p-6 sm:p-8 md:p-12 space-y-6 md:space-y-10 shadow-2xl relative overflow-hidden group">
-        <div className="absolute top-0 right-0 p-8 opacity-5 group-hover:opacity-10 transition-opacity">
-          <MapPin size={120} />
-        </div>
-        <div className="flex items-center gap-6 border-b border-white/5 pb-8 relative z-10">
-          <div className="w-14 h-14 bg-brand/10 border border-brand/20 rounded-2xl flex items-center justify-center text-brand">
-            <MapPin size={28} />
+    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+      <div className="bg-bg-secondary border border-border-main rounded-xl p-5 space-y-5">
+        <div className="flex items-center gap-3.5 pb-4 border-b border-border-main">
+          <div className="w-10 h-10 bg-bg-surface border border-border-main rounded-lg flex items-center justify-center text-text-secondary shrink-0">
+            <MapPin size={18} aria-hidden="true" />
           </div>
-          <div>
-            <h3 className="text-[10px] font-black uppercase tracking-[0.4em] text-text-dim italic">
-              Operational Base
-            </h3>
-            <p className="text-xl sm:text-2xl font-black italic text-white uppercase tracking-tighter">
-              {tournament.location}
+          <div className="min-w-0">
+            <h3 className="text-xs font-medium text-text-dim">Location</h3>
+            <p className="text-base font-semibold text-text-primary truncate">
+              {tournament.location || "Location not set"}
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-6 relative z-10">
-          <div className="w-14 h-14 bg-blue-500/10 border border-blue-500/20 rounded-2xl flex items-center justify-center text-blue-400">
-            <Calendar size={28} />
+        <div className="flex items-center gap-3.5">
+          <div className="w-10 h-10 bg-bg-surface border border-border-main rounded-lg flex items-center justify-center text-text-secondary shrink-0">
+            <Calendar size={18} aria-hidden="true" />
           </div>
-          <div>
-            <h3 className="text-[10px] font-black uppercase tracking-[0.4em] text-text-dim italic">
-              Deployment Date
-            </h3>
-            <p className="text-xl sm:text-2xl font-black italic text-white uppercase tracking-tighter">
-              {new Date(tournament.startDate).toLocaleDateString(undefined, {
-                dateStyle: "long",
-              })}
+          <div className="min-w-0">
+            <h3 className="text-xs font-medium text-text-dim">Start date</h3>
+            <p className="text-base font-semibold text-text-primary tabular-nums">
+              {tournament.startDate
+                ? new Date(tournament.startDate).toLocaleDateString(undefined, {
+                    dateStyle: "long",
+                  })
+                : "Date not set"}
             </p>
           </div>
         </div>
       </div>
 
-      <div className="bg-bg-secondary border border-white/5 rounded-[2.5rem] p-6 sm:p-8 md:p-12 space-y-6 md:space-y-10 shadow-2xl relative overflow-hidden group">
-        <div className="absolute top-0 right-0 p-8 opacity-5 group-hover:opacity-10 transition-opacity">
-          <Users size={120} />
-        </div>
-        <div className="flex items-center gap-6 border-b border-white/5 pb-8 relative z-10">
-          <div className="w-14 h-14 bg-brand/10 border border-brand/20 rounded-2xl flex items-center justify-center text-brand">
-            <Users size={28} />
+      <div className="bg-bg-secondary border border-border-main rounded-xl p-5 space-y-5">
+        <div className="flex items-center gap-3.5 pb-4 border-b border-border-main">
+          <div className="w-10 h-10 bg-bg-surface border border-border-main rounded-lg flex items-center justify-center text-text-secondary shrink-0">
+            <Users size={18} aria-hidden="true" />
           </div>
           <div>
-            <h3 className="text-[10px] font-black uppercase tracking-[0.4em] text-text-dim italic">
-              Registered Units
-            </h3>
-            <p className="text-xl sm:text-2xl font-black italic text-white uppercase tracking-tighter">
-              {stats.teams} Teams Active
+            <h3 className="text-xs font-medium text-text-dim">Teams</h3>
+            <p className="text-base font-semibold text-text-primary tabular-nums">
+              {stats.teams} registered
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-6 relative z-10">
-          <div className="w-14 h-14 bg-green-500/10 border border-green-500/20 rounded-2xl flex items-center justify-center text-green-400">
-            <Activity size={28} />
+        <div className="flex items-center gap-3.5">
+          <div className="w-10 h-10 bg-bg-surface border border-border-main rounded-lg flex items-center justify-center text-text-secondary shrink-0">
+            <Activity size={18} aria-hidden="true" />
           </div>
           <div>
-            <h3 className="text-[10px] font-black uppercase tracking-[0.4em] text-text-dim italic">
-              Battle Status
-            </h3>
-            <p className="text-xl sm:text-2xl font-black italic text-white uppercase tracking-tighter capitalize">
-              {tournament.status}
-            </p>
+            <h3 className="text-xs font-medium text-text-dim">Status</h3>
+            <div className="mt-1">
+              <StatusBadge status={tournament.status} />
+            </div>
           </div>
         </div>
       </div>
 
-      <div className="bg-gradient-to-br from-brand/20 via-transparent to-transparent border border-brand/20 rounded-[2.5rem] p-6 sm:p-8 md:p-12 space-y-6 md:space-y-8 shadow-2xl flex flex-col justify-center text-center group relative overflow-hidden">
-        <div className="absolute top-0 left-0 w-full h-full bg-brand/5 blur-[100px] -z-10" />
-        <Trophy
-          size={64}
-          className="mx-auto text-brand animate-bounce group-hover:scale-110 transition-transform"
-        />
-        <div>
-          <h3 className="text-3xl sm:text-4xl font-black italic text-white uppercase tracking-tighter">
-            Grand Prize
-          </h3>
-          <p className="text-[11px] font-bold uppercase tracking-[0.6em] text-brand mt-4 opacity-60">
-            Victory Awaits
-          </p>
+      <div className="bg-bg-secondary border border-border-main rounded-xl p-5 space-y-5">
+        <div className="flex items-center gap-3.5 pb-4 border-b border-border-main">
+          <div className="w-10 h-10 bg-bg-surface border border-border-main rounded-lg flex items-center justify-center text-text-secondary shrink-0">
+            <Trophy size={18} aria-hidden="true" />
+          </div>
+          <div>
+            <h3 className="text-xs font-medium text-text-dim">Matches</h3>
+            <p className="text-base font-semibold text-text-primary tabular-nums">
+              {stats.matches} scheduled
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-3.5">
+          <div className="w-10 h-10 bg-bg-surface border border-border-main rounded-lg flex items-center justify-center text-text-secondary shrink-0">
+            <User size={18} aria-hidden="true" />
+          </div>
+          <div className="min-w-0">
+            <h3 className="text-xs font-medium text-text-dim">Organizer</h3>
+            <p className="text-base font-semibold text-text-primary truncate">
+              {tournament.organizerName || "—"}
+            </p>
+          </div>
         </div>
       </div>
-    </motion.div>
+    </div>
   );
 }
 
@@ -1430,83 +1846,91 @@ function StandingsSection({
   const prevRankingsRef = useRef<{ [teamId: string]: number }>({});
   const [movedUpTeams, setMovedUpTeams] = useState<{ [teamId: string]: boolean }>({});
 
-  const standings = teams.map((team) => {
-    const teamMatches = matches.filter(
-      (m) =>
-        m.status === "completed" &&
-        (m.teamAId === team.id || m.teamBId === team.id),
-    );
-    const won = teamMatches.filter((m) => m.winnerId === team.id).length;
-    const lost = teamMatches.filter(
-      (m) => m.winnerId && m.winnerId !== team.id && m.winnerId !== "tie",
-    ).length;
-    const tied = teamMatches.filter((m) => m.winnerId === "tie").length;
+  const standings = useMemo(
+    () =>
+      teams.map((team) => {
+        const teamMatches = matches.filter(
+          (m) =>
+            m.status === "completed" &&
+            (m.teamAId === team.id || m.teamBId === team.id)
+        );
+        const won = teamMatches.filter((m) => m.winnerId === team.id).length;
+        const lost = teamMatches.filter(
+          (m) => m.winnerId && m.winnerId !== team.id && m.winnerId !== "tie"
+        ).length;
+        const tied = teamMatches.filter((m) => m.winnerId === "tie").length;
 
-    // NRR Calculation
-    let totalRunsScored = 0;
-    let totalOversFaced = 0;
-    let totalRunsConceded = 0;
-    let totalOversBowled = 0;
+        let totalRunsScored = 0;
+        let totalOversFaced = 0;
+        let totalRunsConceded = 0;
+        let totalOversBowled = 0;
 
-    teamMatches.forEach((m) => {
-      const isTeamA = m.teamAId === team.id;
-      const ownScore = isTeamA ? m.score.teamA : m.score.teamB;
-      const oppScore = isTeamA ? m.score.teamB : m.score.teamA;
-      const maxOvers = m.maxOvers || 20;
+        teamMatches.forEach((m) => {
+          const isTeamA = m.teamAId === team.id;
+          const ownScore = isTeamA ? m.score.teamA : m.score.teamB;
+          const oppScore = isTeamA ? m.score.teamB : m.score.teamA;
+          const maxOvers = m.maxOvers || 20;
 
-      totalRunsScored += ownScore.runs || 0;
-      totalRunsConceded += oppScore.runs || 0;
+          totalRunsScored += ownScore.runs || 0;
+          totalRunsConceded += oppScore.runs || 0;
 
-      if (ownScore.wickets >= 10) {
-        totalOversFaced += maxOvers;
-      } else {
-        totalOversFaced +=
-          Math.floor(ownScore.overs) + ((ownScore.overs % 1) * 10) / 6;
-      }
+          if (ownScore.wickets >= 10) {
+            totalOversFaced += maxOvers;
+          } else {
+            totalOversFaced +=
+              Math.floor(ownScore.overs) + ((ownScore.overs % 1) * 10) / 6;
+          }
 
-      if (oppScore.wickets >= 10) {
-        totalOversBowled += maxOvers;
-      } else {
-        totalOversBowled +=
-          Math.floor(oppScore.overs) + ((oppScore.overs % 1) * 10) / 6;
-      }
-    });
+          if (oppScore.wickets >= 10) {
+            totalOversBowled += maxOvers;
+          } else {
+            totalOversBowled +=
+              Math.floor(oppScore.overs) + ((oppScore.overs % 1) * 10) / 6;
+          }
+        });
 
-    const nrrValue =
-      totalOversFaced > 0 && totalOversBowled > 0
-        ? totalRunsScored / totalOversFaced -
-          totalRunsConceded / totalOversBowled
-        : 0;
+        const nrrValue =
+          totalOversFaced > 0 && totalOversBowled > 0
+            ? totalRunsScored / totalOversFaced -
+              totalRunsConceded / totalOversBowled
+            : 0;
 
-    return {
-      ...team,
-      played: teamMatches.length,
-      won,
-      lost,
-      tied,
-      points: won * 2 + tied * 1,
-      nrr: nrrValue,
-    };
-  });
+        return {
+          ...team,
+          played: teamMatches.length,
+          won,
+          lost,
+          tied,
+          points: won * 2 + tied * 1,
+          nrr: nrrValue,
+        };
+      }),
+    [teams, matches]
+  );
 
-  const sortedStandings = [...standings].sort((a: any, b: any) => {
-    let aValue = a[sortConfig.key];
-    let bValue = b[sortConfig.key];
+  const sortedStandings = useMemo(
+    () =>
+      [...standings].sort((a: any, b: any) => {
+        const aValue = a[sortConfig.key];
+        const bValue = b[sortConfig.key];
 
-    // Secondary sort by Points then NRR if values are equal
-    if (aValue === bValue) {
-      if (sortConfig.key !== "points") {
-        if (a.points !== b.points) return b.points - a.points;
-      }
-      return b.nrr - a.nrr;
-    }
+        if (aValue === bValue) {
+          if (sortConfig.key !== "points") {
+            if (a.points !== b.points) return b.points - a.points;
+          }
+          return b.nrr - a.nrr;
+        }
 
-    if (sortConfig.direction === "asc") {
-      return aValue > bValue ? 1 : -1;
-    } else {
-      return aValue < bValue ? 1 : -1;
-    }
-  });
+        return sortConfig.direction === "asc"
+          ? aValue > bValue
+            ? 1
+            : -1
+          : aValue < bValue
+            ? 1
+            : -1;
+      }),
+    [standings, sortConfig]
+  );
 
   useEffect(() => {
     // Only detect rank changes if we are sorted by normal point basis
@@ -1555,7 +1979,7 @@ function StandingsSection({
     align?: "left" | "center" | "right";
   }) => (
     <th
-      className={`p-3 sm:py-8 sm:px-4 cursor-pointer hover:bg-white/5 transition-colors group/header ${align === "center" ? "text-center" : align === "right" ? "text-right" : "text-left"}`}
+      className={`py-3 px-2.5 sm:py-3.5 sm:px-4 cursor-pointer hover:bg-bg-surface/60 transition-colors group/header whitespace-nowrap ${align === "center" ? "text-center" : align === "right" ? "text-right" : "text-left"}`}
       onClick={() => handleSort(sortKey)}
     >
       <div
@@ -1570,260 +1994,136 @@ function StandingsSection({
     </th>
   );
 
-  const chartData = sortedStandings.map((t) => ({
-    name: t.name,
-    Points: t.points,
-    NRR: Number(t.nrr.toFixed(3)),
-  }));
+  const chartData = useMemo(
+    () =>
+      sortedStandings.map((t) => ({
+        name: t.name,
+        Points: t.points,
+        NRR: Number(t.nrr.toFixed(3)),
+      })),
+    [sortedStandings]
+  );
 
   return (
     <div className="space-y-6">
       {sortedStandings.length > 0 && (
-        <motion.div
-          initial={{ opacity: 0, y: 15 }}
-          animate={{ opacity: 1, y: 0 }}
-          className="bg-bg-secondary p-6 sm:p-8 rounded-[2.5rem] border border-white/5 shadow-2xl backdrop-blur-xl space-y-4"
-        >
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="text-sm font-black uppercase tracking-widest text-white italic flex items-center gap-2">
-                📊 Standings Analytics
-              </h3>
-              <p className="text-[9px] font-bold uppercase tracking-widest text-text-dim mt-0.5">
-                Comparing Points and Net Run Rate (NRR) of Units
-              </p>
-            </div>
+        <div className="bg-bg-secondary p-5 sm:p-6 rounded-xl border border-border-main space-y-3">
+          <div>
+            <h3 className="text-base font-semibold text-text-primary">Standings chart</h3>
+            <p className="text-xs text-text-dim mt-0.5">
+              Points and net run rate by team
+            </p>
           </div>
-          <div className="w-full h-[240px] pt-4">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart
-                data={chartData}
-                margin={{ top: 20, right: 10, left: 10, bottom: 20 }}
-              >
-                <CartesianGrid
-                  strokeDasharray="3 3"
-                  stroke="rgba(255, 255, 255, 0.05)"
-                  vertical={false}
-                />
-                <XAxis
-                  dataKey="name"
-                  stroke="#AEB5BD"
-                  fontSize={9}
-                  fontWeight="900"
-                  tickLine={false}
-                  axisLine={false}
-                  dy={10}
-                />
-                <YAxis
-                  yAxisId="left"
-                  orientation="left"
-                  stroke="#E2FF00"
-                  fontSize={9}
-                  fontWeight="900"
-                  tickLine={false}
-                  axisLine={false}
-                  domain={[0, "auto"]}
-                  allowDecimals={false}
-                />
-                <YAxis
-                  yAxisId="right"
-                  orientation="right"
-                  stroke="#38BDF8"
-                  fontSize={9}
-                  fontWeight="900"
-                  tickLine={false}
-                  axisLine={false}
-                  domain={["auto", "auto"]}
-                />
-                <RechartsTooltip
-                  contentStyle={{
-                    backgroundColor: "#1A1A1A",
-                    border: "1px solid rgba(255, 255, 255, 0.1)",
-                    borderRadius: "1rem",
-                    fontSize: "11px",
-                    fontFamily: "monospace",
-                  }}
-                  itemStyle={{
-                    color: "#fff",
-                  }}
-                  labelClassName="text-white/60 font-bold uppercase mb-1"
-                />
-                <Legend
-                  verticalAlign="top"
-                  height={36}
-                  wrapperStyle={{
-                    fontSize: "10px",
-                    fontWeight: "900",
-                    textTransform: "uppercase",
-                    letterSpacing: "0.1em",
-                    paddingBottom: "10px",
-                  }}
-                />
-                <Bar
-                  yAxisId="left"
-                  dataKey="Points"
-                  fill="#E2FF00"
-                  radius={[6, 6, 0, 0]}
-                  maxBarSize={30}
-                />
-                <Bar
-                  yAxisId="right"
-                  dataKey="NRR"
-                  fill="#38BDF8"
-                  radius={[6, 6, 0, 0]}
-                  maxBarSize={30}
-                />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </motion.div>
+          <Suspense fallback={<Loading label="Loading chart..." />}>
+            <StandingsAnalyticsChart chartData={chartData} />
+          </Suspense>
+        </div>
       )}
 
-      <div className="bg-bg-secondary rounded-[2.5rem] border border-white/5 overflow-hidden shadow-2xl backdrop-blur-xl">
+      <div className="bg-bg-secondary rounded-xl border border-border-main overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-left">
+          <table className="w-full text-left tabular-nums">
             <thead>
-              <tr className="text-[10px] font-black uppercase tracking-[0.2em] text-text-dim border-b border-white/5 bg-white/[0.02]">
-                <th className="p-4 sm:py-8 sm:px-10">#</th>
+              <tr className="text-xs font-semibold text-text-dim border-b border-border-main bg-bg-elevated/60">
+                <th className="py-3.5 px-4">#</th>
                 <SortHeader label="Team" sortKey="name" align="left" />
                 <SortHeader label="P" sortKey="played" />
                 <SortHeader label="W" sortKey="won" />
                 <SortHeader label="L" sortKey="lost" />
                 <SortHeader label="T" sortKey="tied" />
                 <SortHeader label="NRR" sortKey="nrr" align="right" />
-                <SortHeader label="Points" sortKey="points" align="right" />
+                <SortHeader label="Pts" sortKey="points" align="right" />
               </tr>
             </thead>
-            <tbody className="divide-y divide-white/5">
+            <tbody className="divide-y divide-border-main">
               {sortedStandings.map((team, idx) => (
-                <motion.tr
-                  layout
+                <tr
                   key={team.id}
-                  initial={{ backgroundColor: "transparent" }}
-                  animate={
-                    movedUpTeams[team.id]
-                      ? {
-                          backgroundColor: [
-                            "rgba(152, 210, 44, 0.2)",
-                            "rgba(152, 210, 44, 0.05)",
-                            "transparent",
-                          ],
-                        }
-                      : { backgroundColor: "transparent" }
-                  }
-                  transition={{
-                    type: "spring",
-                    stiffness: 300,
-                    damping: 30,
-                    backgroundColor: { duration: 2, ease: "easeInOut" },
-                  }}
-                  className="group hover:bg-white/[0.02] transition-colors relative"
+                  className={`transition-colors hover:bg-bg-elevated/50 ${
+                    movedUpTeams[team.id] ? "bg-brand-muted" : ""
+                  }`}
                 >
-                  <td className="p-3 sm:py-8 sm:px-10 relative">
+                  <td className="py-3.5 px-4">
                     <span
-                      className={`w-6 h-6 sm:w-10 sm:h-10 rounded-xl sm:rounded-2xl flex items-center justify-center font-black italic text-xs sm:text-sm ${idx === 0 && sortConfig.key === "points" && sortConfig.direction === "desc" ? "bg-brand text-black shadow-lg shadow-brand/20" : "bg-white/5 text-text-dim border border-white/5"}`}
+                      className={`w-7 h-7 rounded-md inline-flex items-center justify-center text-xs font-semibold ${
+                        idx === 0 && sortConfig.key === "points" && sortConfig.direction === "desc"
+                          ? "bg-brand text-black"
+                          : "bg-bg-surface text-text-secondary"
+                      }`}
                     >
                       {idx + 1}
                     </span>
-                    {movedUpTeams[team.id] && (
-                      <motion.div
-                        initial={{ opacity: 0, y: 10, scale: 0.5 }}
-                        animate={{ opacity: 1, y: 0, scale: 1 }}
-                        className="absolute left-2 sm:left-4 top-1/2 -translate-y-1/2 text-brand"
-                        title="Moved Up"
-                      >
-                        <TrendingUp size={16} className="animate-pulse" />
-                      </motion.div>
-                    )}
                   </td>
-                  <td className="p-3 sm:py-8 sm:px-4">
-                    <div className="flex items-center gap-6">
-                      <div 
-                        className="w-14 h-14 rounded-2xl flex items-center justify-center shrink-0 overflow-hidden border border-white/10 p-0.5 group-hover:border-brand/40 transition-all hidden sm:flex"
-                        style={{ backgroundColor: team.primaryColor ? `${team.primaryColor}15` : '#98D22C15', borderColor: team.primaryColor || '#98D22C' }}
+                  <td className="py-3.5 px-4">
+                    <div className="flex items-center gap-3">
+                      <div
+                        className="w-9 h-9 rounded-lg items-center justify-center shrink-0 overflow-hidden border border-border-main hidden sm:flex bg-bg-surface"
                       >
                         {team.logoUrl ? (
-                          <img 
-                            src={team.logoUrl} 
-                            alt={team.name} 
-                            className="w-full h-full object-cover rounded-[1.125rem]" 
+                          <img
+                            src={team.logoUrl}
+                            alt={team.name}
+                            width={36}
+                            height={36}
+                            loading="lazy"
+                            className="w-full h-full object-cover"
                             referrerPolicy="no-referrer"
                           />
                         ) : (
-                          <span 
-                            className="text-lg font-black uppercase italic"
-                            style={{ color: team.primaryColor || '#98D22C' }}
-                          >
+                          <span className="text-xs font-semibold text-text-primary">
                             {team.shortName || team.name.slice(0, 2)}
                           </span>
                         )}
                       </div>
-                      <div className="space-y-1">
+                      <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <span className="text-xs sm:text-base font-black uppercase italic text-white tracking-tight group-hover:text-brand transition-colors">
+                          <span className="text-sm font-semibold text-text-primary truncate">
                             {team.name}
                           </span>
                           {team.shortName && (
-                            <span className="text-[9px] font-black uppercase italic px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-white/60">
+                            <span className="text-xs px-1.5 py-0.5 rounded bg-bg-surface text-text-dim">
                               {team.shortName}
                             </span>
                           )}
                         </div>
-                        <div className="flex gap-2">
-                          <span className="text-[8px] font-bold text-text-dim uppercase tracking-widest">
-                            {team.fullPlayers?.length || 0} Players
-                          </span>
+                        <div className="text-xs text-text-dim">
+                          {team.fullPlayers?.length || 0} players
                         </div>
                       </div>
                     </div>
                   </td>
-                  <td className="p-3 sm:py-8 sm:px-4 text-center">
-                    <span className="text-[10px] sm:text-xs font-black font-mono text-text-dim bg-white/5 px-2 sm:px-3 py-1 sm:py-1.5 rounded-lg border border-white/5">
-                      {team.played}
-                    </span>
+                  <td className="py-3.5 px-3 text-center text-sm text-text-secondary">
+                    {team.played}
                   </td>
-                  <td className="p-3 sm:py-8 sm:px-4 text-center">
-                    <span className="text-[10px] sm:text-xs font-black italic text-brand bg-brand/10 px-2 sm:px-3 py-1 sm:py-1.5 rounded-lg border border-brand/20">
-                      {team.won}
-                    </span>
+                  <td className="py-3.5 px-3 text-center text-sm font-semibold text-emerald-300">
+                    {team.won}
                   </td>
-                  <td className="p-3 sm:py-8 sm:px-4 text-center text-[10px] sm:text-xs font-black font-mono text-text-dim">
+                  <td className="py-3.5 px-3 text-center text-sm text-text-secondary">
                     {team.lost}
                   </td>
-                  <td className="p-3 sm:py-8 sm:px-4 text-center text-[10px] sm:text-xs font-black font-mono text-text-dim">
+                  <td className="py-3.5 px-3 text-center text-sm text-text-secondary">
                     {team.tied}
                   </td>
-                  <td className="p-3 sm:py-8 sm:px-4 text-right">
-                    <span
-                      className={`text-[8px] sm:text-[10px] font-black font-mono tracking-tighter ${team.nrr >= 0 ? "text-green-400" : "text-red-400"}`}
-                    >
+                  <td className="py-3.5 px-4 text-right text-sm font-medium">
+                    <span className={team.nrr >= 0 ? "text-emerald-300" : "text-red-300"}>
                       {team.nrr > 0 ? "+" : ""}
                       {team.nrr.toFixed(3)}
                     </span>
                   </td>
-                  <td className="p-3 sm:py-8 sm:px-10 text-right">
-                    <span className="text-xl sm:text-3xl font-black italic text-white tracking-tighter group-hover:scale-110 block transition-transform">
-                      {team.points}
-                    </span>
+                  <td className="py-3.5 px-4 text-right text-base font-bold text-text-primary">
+                    {team.points}
                   </td>
-                </motion.tr>
+                </tr>
               ))}
             </tbody>
           </table>
         </div>
         {standings.length === 0 && (
-          <div className="p-32 text-center space-y-6">
-            <div className="w-24 h-24 bg-white/5 rounded-full flex items-center justify-center mx-auto border border-white/5 text-text-dim/10 relative">
-              <Trophy size={48} />
-              <div className="absolute inset-0 bg-brand/5 blur-2xl rounded-full" />
-            </div>
-            <div className="space-y-2">
-              <div className="text-lg sm:text-xl font-black uppercase italic text-white tracking-tight">
-                No Rankings Yet
-              </div>
-              <div className="text-[10px] font-bold uppercase tracking-widest text-text-dim italic">
-                Complete matches to see the battlefield standings
-              </div>
+          <div className="py-16 px-4 text-center space-y-2">
+            <Trophy size={36} className="mx-auto text-text-dim" aria-hidden="true" />
+            <div className="text-base font-semibold text-text-primary">No standings yet</div>
+            <div className="text-sm text-text-dim">
+              Complete matches to populate standings.
             </div>
           </div>
         )}
@@ -1834,6 +2134,7 @@ function StandingsSection({
 
 function TeamsSection({
   teams,
+  usersMap,
   isOrganizer,
   onAddPlayer,
   onAddTeam,
@@ -1841,6 +2142,7 @@ function TeamsSection({
   tournamentName,
 }: {
   teams: any[];
+  usersMap: Record<string, any>;
   isOrganizer: boolean;
   onAddPlayer: () => void;
   onAddTeam?: () => void;
@@ -1860,52 +2162,25 @@ function TeamsSection({
   const [inviteEmail, setInviteEmail] = useState("");
 
   const [showShareNotificationModal, setShowShareNotificationModal] = useState<{ teamId: string; teamName: string } | null>(null);
-  const [appUsers, setAppUsers] = useState<any[]>([]);
   const [selectedNotifyUser, setSelectedNotifyUser] = useState<string>("");
   const [sendingNotification, setSendingNotification] = useState(false);
   const [searchVal, setSearchVal] = useState("");
 
-  const [registeredUsers, setRegisteredUsers] = useState<any[]>([]);
   const [userSearchText, setUserSearchText] = useState("");
   const [selectedRegUserId, setSelectedRegUserId] = useState("");
 
+  const registeredUsers = useMemo(() => Object.values(usersMap || {}), [usersMap]);
+  const appUsers = useMemo(
+    () => registeredUsers.filter((u: any) => u.uid !== user?.uid),
+    [registeredUsers, user?.uid]
+  );
+
   useEffect(() => {
-    const fetchRegisteredUsers = async () => {
-      try {
-        const snap = await getDocs(collection(db, "users"));
-        const list = snap.docs.map((docSnap) => ({
-          uid: docSnap.id,
-          ...docSnap.data(),
-        }));
-        setRegisteredUsers(list);
-      } catch (err) {
-        console.error("Error fetching registered users list:", err);
-      }
-    };
     if (showPlayerModal) {
-      fetchRegisteredUsers();
       setSelectedRegUserId("");
       setUserSearchText("");
     }
   }, [showPlayerModal]);
-
-  useEffect(() => {
-    const fetchUsersList = async () => {
-      try {
-        const snap = await getDocs(collection(db, "users"));
-        const list = snap.docs.map((docSnap) => ({
-          uid: docSnap.id,
-          ...docSnap.data(),
-        }));
-        setAppUsers(list.filter((u: any) => u.uid !== user?.uid)); // Exclude currently logged-in user
-      } catch (err) {
-        console.error("Error fetching users list for notification:", err);
-      }
-    };
-    if (showShareNotificationModal) {
-      fetchUsersList();
-    }
-  }, [showShareNotificationModal, user]);
 
   const [copiedLinkShareModal, setCopiedLinkShareModal] = useState(false);
   
@@ -2291,17 +2566,21 @@ function TeamsSection({
     }
   };
 
-  useEffect(() => {
-    if (user && teams.length > 0) {
-      return fetchUserRequests();
-    }
-  }, [user, teams]);
+  const currentTournamentId = teams[0]?.tournamentId || tournamentId;
 
-  const fetchUserRequests = () => {
+  useEffect(() => {
+    if (user && isOrganizer && currentTournamentId) {
+      return fetchUserRequests(currentTournamentId);
+    }
+    setUserRequests([]);
+    setInvitations([]);
+  }, [user, isOrganizer, currentTournamentId]);
+
+  const fetchUserRequests = (tId: string) => {
     try {
       const q = query(
         collection(db, "joinRequests"),
-        where("tournamentId", "==", teams[0]?.tournamentId),
+        where("tournamentId", "==", tId),
       );
       const snap1 = onSnapshot(
         q,
@@ -2315,7 +2594,7 @@ function TeamsSection({
 
       const qInv = query(
         collection(db, "invitations"),
-        where("tournamentId", "==", teams[0]?.tournamentId),
+        where("tournamentId", "==", tId),
       );
       const snap2 = onSnapshot(
         qInv,
@@ -2366,7 +2645,7 @@ function TeamsSection({
       await addDoc(collection(db, "invitations"), {
         teamId: showInviteModal,
         tournamentId: team.tournamentId,
-        invitedEmail: inviteEmail,
+        invitedEmail: inviteEmail.trim().toLowerCase(),
         status: "pending",
         createdAt: new Date().toISOString(),
         invitedBy: user?.uid,
@@ -2512,110 +2791,124 @@ function TeamsSection({
   return (
     <div className="space-y-6">
       {cropPlayerPhoto && (
-        <ImageCropper
-          imageSrc={cropPlayerPhoto.src}
-          onCropCompleteAction={handleApplyPlayerCrop}
-          onCancel={() => setCropPlayerPhoto(null)}
-          aspectRatio={1}
-        />
+        <Suspense fallback={<Loading label="Loading cropper..." />}>
+          <ImageCropper
+            imageSrc={cropPlayerPhoto.src}
+            onCropCompleteAction={handleApplyPlayerCrop}
+            onCancel={() => setCropPlayerPhoto(null)}
+            aspectRatio={1}
+          />
+        </Suspense>
       )}
       {cropTeamLogo && (
-        <ImageCropper
-          imageSrc={cropTeamLogo.src}
-          onCropCompleteAction={handleApplyTeamLogoCrop}
-          onCancel={() => setCropTeamLogo(null)}
-          aspectRatio={1}
-        />
+        <Suspense fallback={<Loading label="Loading cropper..." />}>
+          <ImageCropper
+            imageSrc={cropTeamLogo.src}
+            onCropCompleteAction={handleApplyTeamLogoCrop}
+            onCancel={() => setCropTeamLogo(null)}
+            aspectRatio={1}
+          />
+        </Suspense>
       )}
       {cropEditTeamLogo && (
-        <ImageCropper
-          imageSrc={cropEditTeamLogo}
-          onCropCompleteAction={handleApplyEditLogoCrop}
-          onCancel={() => setCropEditTeamLogo(null)}
-          aspectRatio={1}
-        />
+        <Suspense fallback={<Loading label="Loading cropper..." />}>
+          <ImageCropper
+            imageSrc={cropEditTeamLogo}
+            onCropCompleteAction={handleApplyEditLogoCrop}
+            onCancel={() => setCropEditTeamLogo(null)}
+            aspectRatio={1}
+          />
+        </Suspense>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-4 bg-white/5 p-5 px-8 rounded-3xl border border-white/5 shadow-2xl backdrop-blur-sm">
-        <div className="flex items-center gap-4">
-          <div className="w-10 h-10 bg-brand/10 border border-brand/20 rounded-2xl flex items-center justify-center text-brand">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-bg-secondary p-4 sm:p-5 rounded-xl border border-border-main">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 bg-brand/10 border border-brand/20 rounded-lg flex items-center justify-center text-brand shrink-0">
             <Activity size={18} />
           </div>
           <div>
-            <span className="text-[10px] font-black uppercase tracking-[0.3em] text-text-dim italic block leading-none mb-1">
-              Squad Filter
+            <span className="text-sm font-semibold text-text-primary block leading-tight">
+              Team filter
             </span>
-            <span className="text-[9px] font-bold text-brand uppercase tracking-widest">
-              {roleFilter === "all" ? "All Roles" : roleFilter + "s"}
+            <span className="text-xs font-medium text-brand">
+              {roleFilter === "all"
+                ? "All roles"
+                : roleFilter === "batsman"
+                  ? "Batters"
+                  : roleFilter === "bowler"
+                    ? "Bowlers"
+                    : "All-rounders"}
             </span>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 sm:gap-4 w-full sm:w-auto">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full sm:w-auto">
           {isOrganizer && onAddTeam && (
             <button
               onClick={onAddTeam}
-              className="w-full sm:w-auto px-6 py-3.5 bg-brand text-black rounded-2xl font-black uppercase tracking-widest text-[10px] hover:bg-white transition-all transform hover:scale-[1.02] shadow-xl flex items-center justify-center gap-2"
+              className="w-full sm:w-auto min-h-[44px] px-4 bg-brand text-black rounded-lg font-semibold text-sm hover:bg-brand-hover transition-colors flex items-center justify-center gap-2 shrink-0"
             >
-              <Plus size={14} strokeWidth={3} />
-              Add Team
+              <Plus size={16} />
+              Add team
             </button>
           )}
-          <div className="relative group w-full sm:min-w-[220px]">
+          <div className="relative w-full sm:min-w-[220px]">
             <select
               value={roleFilter}
               onChange={(e) => setRoleFilter(e.target.value as any)}
-              className="w-full appearance-none bg-white/5 border border-white/10 rounded-2xl px-6 py-3.5 pr-12 text-[10px] font-black uppercase tracking-[0.2em] text-white outline-none focus:ring-2 focus:ring-brand hover:bg-white/10 transition-all cursor-pointer shadow-xl backdrop-blur-xl"
+              aria-label="Filter players by role"
+              className="w-full min-h-[44px] appearance-none bg-bg-elevated border border-border-strong rounded-lg pl-3.5 pr-10 text-sm font-medium text-text-primary outline-none focus:border-brand hover:border-text-dim transition-colors cursor-pointer"
             >
               <option value="all" className="bg-bg-secondary text-white">
-                Full Squad Stats ({roleCounts.all})
+                All players ({roleCounts.all})
               </option>
               <option value="batsman" className="bg-bg-secondary text-white">
-                Specialist Batsmen ({roleCounts.batsman})
+                Batsmen ({roleCounts.batsman})
               </option>
               <option value="bowler" className="bg-bg-secondary text-white">
-                Strike Bowlers ({roleCounts.bowler})
+                Bowlers ({roleCounts.bowler})
               </option>
               <option
                 value="all-rounder"
                 className="bg-bg-secondary text-white"
               >
-                Impact All-Rounders ({roleCounts["all-rounder"]})
+                All-rounders ({roleCounts["all-rounder"]})
               </option>
             </select>
-            <div className="absolute right-5 top-1/2 -translate-y-1/2 pointer-events-none text-text-dim group-hover:text-brand transition-colors">
-              <ChevronDown size={14} />
-            </div>
+            <ChevronDown
+              size={16}
+              className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+            />
           </div>
         </div>
       </div>
 
       {isOrganizer && userRequests.filter((r) => r.status === "pending").length > 0 && (
-        <div className="bg-brand/5 border border-brand/20 rounded-3xl p-6 space-y-4 shadow-xl">
-          <div className="flex items-center gap-3 mb-2">
-            <div className="w-10 h-10 bg-brand/10 border border-brand/30 rounded-2xl flex items-center justify-center text-brand">
+        <div className="bg-brand/5 border border-brand/20 rounded-xl p-4 sm:p-5 space-y-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 bg-brand/10 border border-brand/25 rounded-lg flex items-center justify-center text-brand shrink-0">
               <User size={18} />
             </div>
             <div>
-              <h3 className="text-sm font-black uppercase text-brand tracking-widest italic">
-                Pending Join Requests
+              <h3 className="text-sm font-semibold text-brand">
+                Pending join requests
               </h3>
-              <p className="text-[10px] uppercase text-text-dim tracking-widest font-bold">
+              <p className="text-xs text-text-secondary">
                 Approve or reject team enrollments
               </p>
             </div>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {userRequests
               .filter((r) => r.status === "pending")
               .map((req) => {
-                const teamName = teams.find(t => t.id === req.teamId)?.name || 'Unknown Team';
+                const teamName = teams.find(t => t.id === req.teamId)?.name || 'Unknown team';
                 return (
                   <div
                     key={req.id}
-                    className="flex flex-col sm:flex-row sm:items-center justify-between bg-white/[0.03] p-4 rounded-xl border border-white/5 gap-4"
+                    className="flex flex-col sm:flex-row sm:items-center justify-between bg-bg-secondary p-3.5 rounded-lg border border-border-main gap-3"
                   >
-                    <div className="flex items-center gap-3">
-                      <div className="w-10 h-10 rounded-xl bg-white/5 overflow-hidden flex items-center justify-center border border-white/10 shrink-0">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-lg bg-bg-elevated overflow-hidden flex items-center justify-center border border-border-main shrink-0">
                         {req.userPhotoUrl ? (
                           <img
                             src={req.userPhotoUrl}
@@ -2626,25 +2919,25 @@ function TeamsSection({
                           <User size={16} className="text-text-dim" />
                         )}
                       </div>
-                      <div>
-                        <span className="text-xs text-white font-black italic uppercase tracking-tight block truncate">
+                      <div className="min-w-0">
+                        <span className="text-sm font-semibold text-text-primary block truncate">
                           {req.userName}
                         </span>
-                        <span className="text-[10px] text-text-dim uppercase tracking-widest font-bold">
-                          Joining: <span className="text-brand">{teamName}</span>
+                        <span className="text-xs text-text-secondary block truncate">
+                          Joining <span className="text-brand font-medium">{teamName}</span>
                         </span>
                       </div>
                     </div>
                     <div className="flex gap-2 shrink-0">
                       <button
                         onClick={() => handleApproveRequest(req)}
-                        className="flex-1 sm:flex-none px-4 py-2 bg-brand/10 hover:bg-brand text-brand hover:text-black rounded-lg transition-colors font-bold text-[10px] uppercase tracking-widest flex items-center justify-center gap-2"
+                        className="flex-1 sm:flex-none min-h-[44px] px-3.5 bg-brand/15 hover:bg-brand text-brand hover:text-black rounded-lg transition-colors font-semibold text-xs flex items-center justify-center gap-1.5"
                       >
                         <Check size={14} /> Approve
                       </button>
                       <button
                         onClick={() => handleRejectRequest(req.id)}
-                        className="flex-1 sm:flex-none px-4 py-2 bg-red-500/10 hover:bg-red-500 text-red-500 hover:text-white rounded-lg transition-colors font-bold text-[10px] uppercase tracking-widest flex items-center justify-center gap-2"
+                        className="flex-1 sm:flex-none min-h-[44px] px-3.5 bg-red-500/10 hover:bg-red-500 text-red-400 hover:text-white rounded-lg transition-colors font-semibold text-xs flex items-center justify-center gap-1.5"
                       >
                         <X size={14} /> Reject
                       </button>
@@ -2656,45 +2949,46 @@ function TeamsSection({
         </div>
       )}
 
-      <div className="flex flex-col gap-4 sm:gap-6 lg:gap-8">
+      <div className="flex flex-col gap-4 sm:gap-5">
         {teams.map((team) => (
           <div
             key={team.id}
-            className="bg-bg-secondary border border-white/5 rounded-2xl sm:rounded-3xl p-4 sm:p-5 lg:p-6 space-y-4 sm:space-y-6 shadow-xl group hover:border-brand/40 transition-all flex flex-col"
+            className="bg-bg-secondary border border-border-main rounded-xl p-4 sm:p-5 space-y-4 group hover:border-border-strong transition-colors flex flex-col"
           >
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
-              <div className="flex items-center gap-4 w-full sm:w-auto overflow-hidden">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3.5 w-full sm:w-auto min-w-0">
                 {/* Team Branding Logo / Avatar */}
-                <div 
-                  className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl flex items-center justify-center shrink-0 overflow-hidden border border-white/10 relative group/teamlogo"
-                  style={{ backgroundColor: team.primaryColor ? `${team.primaryColor}15` : '#98D22C15', borderColor: team.primaryColor || '#98D22C' }}
+                <div
+                  className="w-12 h-12 sm:w-14 sm:h-14 rounded-xl flex items-center justify-center shrink-0 overflow-hidden border border-border-strong relative group/teamlogo"
+                  style={{ backgroundColor: team.primaryColor ? `${team.primaryColor}15` : '#f59e0b15', borderColor: team.primaryColor || undefined }}
                 >
                   {uploadingTeamId === team.id ? (
-                    <div className="w-6 h-6 border-2 border-brand border-t-transparent rounded-full animate-spin" />
+                    <div className="w-5 h-5 border-2 border-brand border-t-transparent rounded-full animate-spin" />
                   ) : team.logoUrl ? (
-                    <img 
-                      src={team.logoUrl} 
-                      alt={team.name} 
-                      className="w-full h-full object-cover" 
+                    <img
+                      src={team.logoUrl}
+                      alt={team.name}
+                      className="w-full h-full object-cover"
+                      loading="lazy"
                       referrerPolicy="no-referrer"
                     />
                   ) : (
-                    <span 
-                      className="text-lg sm:text-xl font-black uppercase italic"
-                      style={{ color: team.primaryColor || '#98D22C' }}
+                    <span
+                      className="text-base sm:text-lg font-bold"
+                      style={{ color: team.primaryColor || '#f59e0b' }}
                     >
                       {team.shortName || team.name.slice(0, 2)}
                     </span>
                   )}
 
                   {isOrganizer && (
-                    <label 
-                      className="absolute inset-0 bg-black/75 opacity-0 group-hover/teamlogo:opacity-100 flex flex-col items-center justify-center cursor-pointer transition-all duration-200 select-none text-brand"
+                    <label
+                      className="absolute inset-0 bg-black/75 opacity-0 group-hover/teamlogo:opacity-100 flex flex-col items-center justify-center cursor-pointer transition-opacity select-none text-brand"
                       onClick={(e) => e.stopPropagation()}
-                      title="Upload Team Logo"
+                      title="Upload team logo"
                     >
-                      <Camera size={16} className="mb-0.5 text-brand" />
-                      <span className="text-[7px] font-black uppercase tracking-widest leading-none text-white">Upload</span>
+                      <Camera size={14} className="mb-0.5 text-brand" />
+                      <span className="text-xs font-medium leading-none text-white">Logo</span>
                       <input
                         type="file"
                         className="hidden"
@@ -2719,30 +3013,30 @@ function TeamsSection({
                   )}
                 </div>
 
-                <div className="space-y-1 overflow-hidden">
+                <div className="space-y-0.5 min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <h3 className="text-xl sm:text-2xl font-black uppercase text-white italic tracking-tighter truncate group-hover:text-brand transition-colors">
+                    <h3 className="text-lg sm:text-xl font-bold text-text-primary truncate group-hover:text-brand transition-colors">
                       {team.name}
                     </h3>
                     {team.shortName && (
-                      <span className="text-[10px] font-black uppercase italic px-1.5 py-0.5 rounded-md bg-white/5 border border-white/10 text-white/60">
+                      <span className="text-xs font-semibold px-2 py-0.5 rounded bg-bg-elevated border border-border-main text-text-secondary">
                         {team.shortName}
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-1.5 sm:gap-2">
-                    <div 
-                      className="w-1.5 h-1.5 rounded-full" 
-                      style={{ backgroundColor: team.primaryColor || '#98D22C' }}
+                  <div className="flex items-center gap-1.5">
+                    <div
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: team.primaryColor || '#f59e0b' }}
                     />
-                    <span className="text-[10px] font-bold text-text-dim uppercase tracking-widest italic">
-                      {team.players?.length || 0} Registered Players
+                    <span className="text-xs text-text-secondary tabular-nums">
+                      {team.players?.length || 0} registered players
                     </span>
                   </div>
                 </div>
               </div>
               {isOrganizer && (
-                <div className="shrink-0 flex gap-2 p-1.5 bg-white/5 rounded-2xl border border-white/5 backdrop-blur-md w-full sm:w-auto overflow-x-auto custom-scrollbar">
+                <div className="shrink-0 flex gap-1.5 p-1 bg-bg-main rounded-lg border border-border-main w-full sm:w-auto overflow-x-auto no-scrollbar">
                   <button
                     onClick={() => {
                       setShowEditTeamModal(team);
@@ -2751,22 +3045,25 @@ function TeamsSection({
                       setEditTeamLogoUrl(team.logoUrl || "");
                       setEditTeamColor(team.primaryColor || "#98D22C");
                     }}
-                    className="p-2.5 hover:bg-white/10 text-white/40 hover:text-white transition-all rounded-xl"
-                    title="Edit Team"
+                    className="min-w-[44px] min-h-[44px] flex items-center justify-center hover:bg-bg-elevated text-text-secondary hover:text-text-primary transition-colors rounded-lg shrink-0"
+                    title="Edit team"
+                    aria-label={`Edit ${team.name}`}
                   >
                     <Edit size={16} />
                   </button>
                   <button
                     onClick={() => setShowPlayerModal(team.id)}
-                    className="p-2.5 hover:bg-brand/10 text-brand/60 hover:text-brand transition-all rounded-xl"
-                    title="Add Player"
+                    className="min-w-[44px] min-h-[44px] flex items-center justify-center hover:bg-brand/10 text-brand/80 hover:text-brand transition-colors rounded-lg shrink-0"
+                    title="Add player"
+                    aria-label={`Add player to ${team.name}`}
                   >
                     <UserPlus size={16} />
                   </button>
                   <button
                     onClick={() => setShowInviteModal(team.id)}
-                    className="p-2.5 hover:bg-blue-500/10 text-blue-400/60 hover:text-blue-400 transition-all rounded-xl border border-transparent bg-white/5"
-                    title="Invite via Email"
+                    className="min-w-[44px] min-h-[44px] flex items-center justify-center hover:bg-blue-500/10 text-blue-400/80 hover:text-blue-400 transition-colors rounded-lg shrink-0"
+                    title="Invite via email"
+                    aria-label={`Invite player to ${team.name}`}
                   >
                     <Mail size={16} />
                   </button>
@@ -2776,19 +3073,21 @@ function TeamsSection({
                       setSelectedNotifyUser("");
                       setSearchVal("");
                     }}
-                    className={`p-2.5 transition-all rounded-xl border flex items-center justify-center ${
+                    className={`min-w-[44px] min-h-[44px] flex items-center justify-center transition-colors rounded-lg shrink-0 ${
                       showShareNotificationModal?.teamId === team.id
-                        ? "bg-brand text-black border-brand animate-pulse"
-                        : "hover:bg-brand/10 text-brand/60 hover:text-brand border-transparent bg-white/5"
+                        ? "bg-brand text-black"
+                        : "hover:bg-brand/10 text-brand/80 hover:text-brand"
                     }`}
-                    title="Share Team & Notify User"
+                    title="Share team and notify user"
+                    aria-label={`Share ${team.name}`}
                   >
                     <Share2 size={16} />
                   </button>
                   <button
                     onClick={() => setConfirmDeleteTeam(team.id)}
-                    className="p-2.5 hover:bg-red-500/10 text-red-500/40 hover:text-red-500 transition-all rounded-xl"
-                    title="Delete Team"
+                    className="min-w-[44px] min-h-[44px] flex items-center justify-center hover:bg-red-500/10 text-red-400/80 hover:text-red-400 transition-colors rounded-lg shrink-0"
+                    title="Delete team"
+                    aria-label={`Delete ${team.name}`}
                   >
                     <Trash2 size={16} />
                   </button>
@@ -2800,11 +3099,11 @@ function TeamsSection({
               invitations.filter(
                 (r) => r.teamId === team.id && r.status === "pending",
               ).length > 0 && (
-                <div className="bg-blue-500/5 rounded-2xl p-6 space-y-4 border border-blue-500/10 border-dashed mb-4 mt-4">
+                <div className="bg-blue-500/5 rounded-xl p-4 space-y-3 border border-blue-500/20 border-dashed">
                   <div className="flex items-center gap-2">
-                    <Mail size={12} className="text-blue-400" />
-                    <span className="text-[10px] font-black uppercase text-blue-400 tracking-[0.2em] italic">
-                      Pending Invitations
+                    <Mail size={14} className="text-blue-400" />
+                    <span className="text-xs font-semibold text-blue-400">
+                      Pending invitations
                     </span>
                   </div>
                   <div className="space-y-2">
@@ -2815,21 +3114,19 @@ function TeamsSection({
                       .map((inv) => (
                         <div
                           key={inv.id}
-                          className="flex items-center justify-between bg-white/[0.03] p-3 rounded-xl border border-white/5"
+                          className="flex items-center justify-between gap-3 bg-bg-main p-2.5 rounded-lg border border-border-main"
                         >
-                          <div className="flex items-center gap-3">
-                            <div className="w-8 h-8 rounded-lg bg-white/5 overflow-hidden flex items-center justify-center border border-white/10">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-8 h-8 rounded-lg bg-bg-elevated flex items-center justify-center border border-border-main shrink-0">
                               <Mail size={14} className="text-text-dim" />
                             </div>
-                            <span className="text-[11px] text-white font-black italic uppercase tracking-tight">
+                            <span className="text-sm font-medium text-text-primary truncate">
                               {inv.invitedEmail}
                             </span>
                           </div>
-                          <div className="flex gap-2">
-                            <span className="text-[9px] uppercase tracking-widest text-text-dim font-bold flex items-center">
-                              Sent
-                            </span>
-                          </div>
+                          <span className="text-xs font-medium text-text-secondary shrink-0">
+                            Sent
+                          </span>
                         </div>
                       ))}
                   </div>
@@ -2837,7 +3134,7 @@ function TeamsSection({
               )}
 
             {team.players && team.players.length > 0 ? (
-              <div className="grid grid-cols-1 gap-4">
+              <div className="grid grid-cols-1 gap-2.5">
                 {(team.fullPlayers || team.players)
                   .filter(
                     (p: any) => roleFilter === "all" || p.role === roleFilter,
@@ -2857,33 +3154,34 @@ function TeamsSection({
                     return (
                       <div
                         key={p.id}
-                        className="flex flex-col gap-2 p-4 bg-white/5 border border-white/5 rounded-2xl text-[10px] font-bold uppercase tracking-widest text-text-dim hover:text-white transition-all group/player hover:bg-white/10"
+                        className="flex flex-col gap-2 p-3 sm:p-3.5 bg-bg-main/60 border border-border-main rounded-xl hover:border-border-strong transition-colors group/player"
                       >
                         <div
-                          className="flex items-center justify-between cursor-pointer group/name"
+                          className="flex items-center justify-between gap-2 cursor-pointer group/name"
                           onClick={toggleExpand}
                         >
-                          <div className="flex items-center gap-2 overflow-hidden">
-                            <div className="relative group/avatar">
-                              <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 overflow-hidden flex items-center justify-center relative shadow-inner">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="relative group/avatar shrink-0">
+                              <div className="w-11 h-11 rounded-xl bg-bg-elevated border border-border-main overflow-hidden flex items-center justify-center relative">
                                 {uploadingPlayerId === p.id ? (
-                                  <div className="w-6 h-6 border-2 border-brand border-t-transparent rounded-full animate-spin" />
+                                  <div className="w-5 h-5 border-2 border-brand border-t-transparent rounded-full animate-spin" />
                                 ) : fullPlayer.photoUrl ? (
                                   <img
                                     src={fullPlayer.photoUrl}
                                     alt={fullPlayer.name}
                                     className="w-full h-full object-cover"
+                                    loading="lazy"
                                     referrerPolicy="no-referrer"
                                   />
                                 ) : (
-                                  <User size={20} className="text-white/20" />
+                                  <User size={18} className="text-text-dim" />
                                 )}
                               </div>
                               {isOrganizer && (
-                                <label 
-                                  className="absolute inset-0 bg-black/60 opacity-0 group-hover/avatar:opacity-100 flex items-center justify-center rounded-2xl cursor-pointer transition-all"
+                                <label
+                                  className="absolute inset-0 bg-black/60 opacity-0 group-hover/avatar:opacity-100 flex items-center justify-center rounded-xl cursor-pointer transition-opacity"
                                   onClick={(e) => e.stopPropagation()}
-                                  title="Upload Photo"
+                                  title="Upload photo"
                                 >
                                   <Camera size={14} className="text-brand" />
                                   <input
@@ -2899,12 +3197,12 @@ function TeamsSection({
                                 </label>
                               )}
                             </div>
-                            <div className="flex flex-col">
-                              <span className="truncate font-black italic text-sm group-hover/name:text-brand transition-colors">
+                            <div className="flex flex-col min-w-0">
+                              <span className="truncate font-semibold text-sm text-text-primary group-hover/name:text-brand transition-colors">
                                 {fullPlayer.name}
                               </span>
-                              <div className="flex items-center gap-2 mt-1">
-                                <span className={`px-2 py-0.5 rounded-full text-[8px] font-bold uppercase tracking-wider ${
+                              <div className="flex items-center flex-wrap gap-1.5 mt-1">
+                                <span className={`px-2 py-0.5 rounded text-xs font-medium capitalize ${
                                   (fullPlayer.role || "batsman") === "all-rounder"
                                     ? "bg-brand/10 text-brand border border-brand/20"
                                     : (fullPlayer.role || "batsman") === "bowler"
@@ -2914,35 +3212,31 @@ function TeamsSection({
                                   {fullPlayer.role || "batsman"}
                                 </span>
                                 {team.captainId === p.id && (
-                                  <span className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[8px] font-bold uppercase tracking-wider bg-orange-500/10 text-orange-400 border border-orange-500/20">
-                                    <Crown size={8} /> Captain
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                                    <Crown size={11} /> Captain
                                   </span>
                                 )}
-                                {(fullPlayer.totalRuns > 0 ||
-                                  fullPlayer.totalWickets > 0) && (
-                                  <div className="w-[1px] h-2 bg-white/20 mx-1" />
-                                )}
                                 {fullPlayer.totalRuns > 0 && (
-                                  <span className="text-[7px] font-bold text-brand">
+                                  <span className="text-xs font-medium text-brand tabular-nums">
                                     R: {fullPlayer.totalRuns}
                                   </span>
                                 )}
                                 {fullPlayer.totalWickets > 0 && (
-                                  <span className="text-[7px] font-bold text-blue-400">
+                                  <span className="text-xs font-medium text-blue-400 tabular-nums">
                                     W: {fullPlayer.totalWickets}
                                   </span>
                                 )}
                               </div>
                             </div>
                           </div>
-                          <div className="flex items-center gap-1.5 min-w-max">
+                          <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
                             {isOrganizer && (
                               <label
-                                className="p-1.5 hover:text-brand transition-all cursor-pointer opacity-100 group-hover/player:bg-white/5 rounded-lg flex items-center justify-center shrink-0"
-                                title="Upload Photo"
+                                className="hidden sm:flex min-w-[36px] min-h-[36px] hover:text-brand hover:bg-bg-elevated transition-colors cursor-pointer rounded-lg items-center justify-center text-text-secondary"
+                                title="Upload photo"
                                 onClick={(e) => e.stopPropagation()}
                               >
-                                <Camera size={14} />
+                                <Camera size={15} />
                                 <input
                                   type="file"
                                   className="hidden"
@@ -2986,13 +3280,11 @@ function TeamsSection({
                                   matchLogs: pData.matchLogs || [],
                                 });
                               }}
-                              className="p-1.5 hover:text-brand transition-all flex items-center justify-center rounded-lg"
-                              title="Detailed Profile"
+                              className="min-w-[40px] min-h-[40px] hover:text-brand hover:bg-bg-elevated transition-colors flex items-center justify-center rounded-lg text-text-secondary"
+                              title="Detailed profile"
+                              aria-label={`View stats for ${fullPlayer.name}`}
                             >
-                              <BarChart2
-                                size={14}
-                                className="text-text-dim group-hover/player:text-brand transition-all shrink-0"
-                              />
+                              <BarChart2 size={15} />
                             </button>
                             {isOrganizer && team.captainId !== p.id && (
                               <button
@@ -3000,10 +3292,11 @@ function TeamsSection({
                                   e.stopPropagation();
                                   handleMakeCaptain(team.id, p.id);
                                 }}
-                                className="p-1.5 hover:text-orange-500 transition-all cursor-pointer opacity-0 group-hover/player:opacity-100 shrink-0"
-                                title="Make Captain"
+                                className="min-w-[36px] min-h-[36px] flex items-center justify-center hover:text-amber-400 hover:bg-bg-elevated transition-colors rounded-lg text-text-secondary sm:opacity-0 sm:group-hover/player:opacity-100"
+                                title="Make captain"
+                                aria-label={`Make ${fullPlayer.name} captain`}
                               >
-                                <Crown size={14} />
+                                <Crown size={15} />
                               </button>
                             )}
                             {isOrganizer && (
@@ -3015,17 +3308,18 @@ function TeamsSection({
                                     player: p,
                                   });
                                 }}
-                                className="p-1.5 hover:text-red-500 transition-all cursor-pointer opacity-0 group-hover/player:opacity-100 shrink-0"
-                                title="Remove Player"
+                                className="min-w-[36px] min-h-[36px] flex items-center justify-center hover:text-red-400 hover:bg-red-500/10 transition-colors rounded-lg text-text-secondary sm:opacity-0 sm:group-hover/player:opacity-100"
+                                title="Remove player"
+                                aria-label={`Remove ${fullPlayer.name}`}
                               >
-                                <UserMinus size={14} />
+                                <UserMinus size={15} />
                               </button>
                             )}
                             <motion.div
                               animate={{ rotate: isExpanded ? 180 : 0 }}
-                              className="p-1 text-text-dim"
+                              className="p-1.5 text-text-secondary"
                             >
-                              <ChevronDown size={14} />
+                              <ChevronDown size={15} />
                             </motion.div>
                           </div>
                         </div>
@@ -3039,37 +3333,37 @@ function TeamsSection({
                           className="overflow-hidden"
                         >
                           {fullPlayer && (
-                            <div className="space-y-4 border-t border-white/5 pt-4">
+                            <div className="space-y-3 border-t border-border-main pt-3">
                               {/* Batting Stats */}
                               <div className="space-y-2">
-                                <div className="flex items-center gap-2">
-                                  <Activity size={10} className="text-brand" />
-                                  <span className="text-[8px] font-black uppercase text-brand/60 tracking-wider">
-                                    Batting Performance
+                                <div className="flex items-center gap-1.5">
+                                  <Activity size={12} className="text-brand" />
+                                  <span className="text-xs font-semibold text-brand">
+                                    Batting
                                   </span>
                                 </div>
                                 <div className="grid grid-cols-3 gap-2">
-                                  <div className="p-2 bg-white/5 rounded-xl border border-white/5">
-                                    <span className="block text-[7px] text-text-dim mb-1">
+                                  <div className="p-2.5 bg-bg-secondary rounded-lg border border-border-main">
+                                    <span className="block text-xs text-text-secondary mb-0.5">
                                       Runs
                                     </span>
-                                    <span className="block font-black text-white text-xs italic">
+                                    <span className="block font-bold text-text-primary text-sm tabular-nums">
                                       {fullPlayer.totalRuns || 0}
                                     </span>
                                   </div>
-                                  <div className="p-2 bg-white/5 rounded-xl border border-white/5">
-                                    <span className="block text-[7px] text-text-dim mb-1">
+                                  <div className="p-2.5 bg-bg-secondary rounded-lg border border-border-main">
+                                    <span className="block text-xs text-text-secondary mb-0.5">
                                       100s
                                     </span>
-                                    <span className="block font-black text-white text-xs italic">
+                                    <span className="block font-bold text-text-primary text-sm tabular-nums">
                                       {fullPlayer.centuries || 0}
                                     </span>
                                   </div>
-                                  <div className="p-2 bg-white/5 rounded-xl border border-white/5">
-                                    <span className="block text-[7px] text-text-dim mb-1">
+                                  <div className="p-2.5 bg-bg-secondary rounded-lg border border-border-main">
+                                    <span className="block text-xs text-text-secondary mb-0.5">
                                       HS
                                     </span>
-                                    <span className="block font-black text-white text-xs italic">
+                                    <span className="block font-bold text-text-primary text-sm tabular-nums">
                                       {fullPlayer.highestScore || 0}
                                     </span>
                                   </div>
@@ -3078,36 +3372,33 @@ function TeamsSection({
 
                               {/* Bowling Stats */}
                               <div className="space-y-2">
-                                <div className="flex items-center gap-2">
-                                  <Activity
-                                    size={10}
-                                    className="text-blue-400"
-                                  />
-                                  <span className="text-[8px] font-black uppercase text-blue-400/60 tracking-wider">
-                                    Bowling Performance
+                                <div className="flex items-center gap-1.5">
+                                  <Activity size={12} className="text-blue-400" />
+                                  <span className="text-xs font-semibold text-blue-400">
+                                    Bowling
                                   </span>
                                 </div>
                                 <div className="grid grid-cols-2 gap-2">
-                                  <div className="p-2 bg-white/5 rounded-xl border border-white/5">
-                                    <span className="block text-[7px] text-text-dim mb-1">
+                                  <div className="p-2.5 bg-bg-secondary rounded-lg border border-border-main">
+                                    <span className="block text-xs text-text-secondary mb-0.5">
                                       Wickets
                                     </span>
-                                    <span className="block font-black text-white text-xs italic">
+                                    <span className="block font-bold text-text-primary text-sm tabular-nums">
                                       {fullPlayer.totalWickets || 0}
                                     </span>
                                   </div>
-                                  <div className="p-2 bg-white/5 rounded-xl border border-white/5">
-                                    <span className="block text-[7px] text-text-dim mb-1">
-                                      Best Fig.
+                                  <div className="p-2.5 bg-bg-secondary rounded-lg border border-border-main">
+                                    <span className="block text-xs text-text-secondary mb-0.5">
+                                      Best figures
                                     </span>
-                                    <span className="block font-black text-white text-xs italic">
+                                    <span className="block font-bold text-text-primary text-sm tabular-nums">
                                       {fullPlayer.bestBowlingFigures || "-"}
                                     </span>
                                   </div>
                                 </div>
                               </div>
 
-                              <div className="flex justify-between items-center text-[7px] font-mono text-text-dim italic opacity-50 px-1 pt-1">
+                              <div className="flex flex-wrap justify-between items-center gap-2 text-xs text-text-secondary px-1 pt-0.5 tabular-nums">
                                 <span>
                                   Matches: {fullPlayer.matchesPlayed || 0}
                                 </span>
@@ -3124,26 +3415,26 @@ function TeamsSection({
                   })}
               </div>
             ) : (
-              <p className="text-text-dim/40 text-[10px] font-bold uppercase tracking-[0.2em] text-center py-6 bg-white/5 rounded-xl border border-dashed border-white/10 uppercase">
-                No players registered
+              <p className="text-text-secondary text-sm text-center py-6 bg-bg-main/50 rounded-lg border border-dashed border-border-strong">
+                No players registered yet
               </p>
             )}
 
             {isOrganizer && (
-              <div className="flex flex-col sm:flex-row gap-3 mt-4">
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
                 <button
                   onClick={() => setShowPlayerModal(team.id)}
-                  className="w-full py-3 border border-dashed border-white/10 rounded-xl text-[10px] font-bold uppercase tracking-widest text-text-dim hover:text-brand hover:border-brand/40 hover:bg-brand/5 transition-all flex items-center justify-center gap-2"
+                  className="w-full min-h-[44px] border border-dashed border-border-strong rounded-lg text-sm font-medium text-text-secondary hover:text-brand hover:border-brand/50 hover:bg-brand/5 transition-colors flex items-center justify-center gap-2"
                 >
-                  <UserPlus size={14} />
-                  Add Player
+                  <UserPlus size={16} />
+                  Add player
                 </button>
                 <button
                   onClick={() => setShowInviteModal(team.id)}
-                  className="w-full py-3 border border-dashed border-white/10 rounded-xl text-[10px] font-bold uppercase tracking-widest text-text-dim hover:text-blue-400 hover:border-blue-400/40 hover:bg-blue-500/5 transition-all flex items-center justify-center gap-2"
+                  className="w-full min-h-[44px] border border-dashed border-border-strong rounded-lg text-sm font-medium text-text-secondary hover:text-blue-400 hover:border-blue-400/50 hover:bg-blue-500/5 transition-colors flex items-center justify-center gap-2"
                 >
-                  <Mail size={14} />
-                  Invite User
+                  <Mail size={16} />
+                  Invite user
                 </button>
               </div>
             )}
@@ -3153,108 +3444,128 @@ function TeamsSection({
 
       {/* Add Player Modal */}
       {showPlayerModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-sm">
           <motion.div
-            initial={{ opacity: 0, scale: 0.9 }}
+            initial={{ opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
-            className="bg-bg-secondary border border-white/10 rounded-3xl p-8 w-full max-w-md shadow-2xl"
+            transition={{ duration: 0.15 }}
+            className="bg-bg-secondary border border-border-strong rounded-xl w-full max-w-md max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Add player to team"
           >
-            <h2 className="text-xl sm:text-2xl font-black uppercase mb-6 tracking-tighter text-white italic">
-              Add Player to Team
-            </h2>
-            <form onSubmit={handleAddPlayer} className="space-y-4">
-              <div className="space-y-2 border-b border-white/5 pb-4">
-                <label className="text-[10px] font-black uppercase tracking-widest text-text-dim px-2 block">
-                  Autofill from Registered User (Optional)
-                </label>
-                
-                {/* Search box for registered users */}
-                <input
-                  type="text"
-                  placeholder="Search registered users by name/email..."
-                  value={userSearchText}
-                  onChange={(e) => setUserSearchText(e.target.value)}
-                  className="w-full px-4 py-2 bg-white/5 border border-white/10 rounded-xl text-xs text-white placeholder:text-text-dim/40 outline-none focus:ring-2 focus:ring-brand"
-                />
-
-                <select
-                  value={selectedRegUserId}
-                  onChange={(e) => {
-                    const uid = e.target.value;
-                    setSelectedRegUserId(uid);
-                    if (uid) {
-                      const matchedUser = registeredUsers.find((u) => u.uid === uid);
-                      if (matchedUser) {
-                        setNewPlayerName(matchedUser.displayName || matchedUser.email?.split("@")[0] || "");
-                      }
-                    }
-                  }}
-                  className="w-full px-4 py-2.5 bg-white/5 border border-white/10 rounded-xl text-xs text-white outline-none focus:ring-2 focus:ring-brand cursor-pointer"
-                >
-                  <option value="" className="bg-bg-secondary text-text-dim">
-                    -- Select Registered User --
-                  </option>
-                  {registeredUsers
-                    .filter((u) => {
-                      const term = userSearchText.toLowerCase();
-                      return (
-                        (u.displayName || "").toLowerCase().includes(term) ||
-                        (u.email || "").toLowerCase().includes(term)
-                      );
-                    })
-                    .map((u) => (
-                      <option key={u.uid} value={u.uid} className="bg-bg-secondary text-white">
-                        {u.displayName || u.email?.split("@")[0] || "User"} ({u.email})
-                      </option>
-                    ))}
-                </select>
-              </div>
-
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                  Player Name
-                </label>
-                <input
-                  type="text"
-                  value={newPlayerName}
-                  onChange={(e) => setNewPlayerName(e.target.value)}
-                  className="w-full px-4 py-3 bg-white/5 border border-white/5 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand"
-                  placeholder="e.g. Virat Kohli"
-                  required
-                />
-              </div>
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                  Player Role
-                </label>
-                <div className="flex gap-2">
-                  {(["batsman", "bowler", "all-rounder"] as const).map((r) => (
-                    <button
-                      key={r}
-                      type="button"
-                      onClick={() => setNewPlayerRole(r)}
-                      className={`flex-1 py-3 rounded-xl border text-[10px] font-bold uppercase tracking-widest transition-all ${newPlayerRole === r ? "bg-brand text-black border-brand" : "bg-white/5 text-text-dim border-white/5 hover:border-white/20"}`}
+            <div className="shrink-0 flex items-center justify-between px-5 py-4 border-b border-border-main">
+              <h2 className="text-lg font-bold text-text-primary">
+                Add player to team
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowPlayerModal(null)}
+                aria-label="Close modal"
+                className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center hover:bg-bg-elevated rounded-lg text-text-secondary hover:text-text-primary transition-colors"
+              >
+                <X size={20} />
+              </button>
+            </div>
+            <form onSubmit={handleAddPlayer} className="flex flex-col flex-1 min-h-0">
+              <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+                <div className="space-y-2 border-b border-border-main pb-4">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Autofill from registered user (optional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Search registered users by name or email..."
+                    value={userSearchText}
+                    onChange={(e) => setUserSearchText(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary placeholder:text-text-dim outline-none focus:border-brand"
+                  />
+                  <div className="relative">
+                    <select
+                      value={selectedRegUserId}
+                      onChange={(e) => {
+                        const uid = e.target.value;
+                        setSelectedRegUserId(uid);
+                        if (uid) {
+                          const matchedUser = registeredUsers.find((u) => u.uid === uid);
+                          if (matchedUser) {
+                            setNewPlayerName(matchedUser.displayName || matchedUser.email?.split("@")[0] || "");
+                          }
+                        }
+                      }}
+                      aria-label="Select registered user"
+                      className="w-full min-h-[44px] appearance-none pl-3.5 pr-10 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand cursor-pointer"
                     >
-                      {r}
-                    </button>
-                  ))}
+                      <option value="" className="bg-bg-secondary text-text-dim">
+                        Select registered user
+                      </option>
+                      {registeredUsers
+                        .filter((u) => {
+                          const term = userSearchText.toLowerCase();
+                          return (
+                            (u.displayName || "").toLowerCase().includes(term) ||
+                            (u.email || "").toLowerCase().includes(term)
+                          );
+                        })
+                        .map((u) => (
+                          <option key={u.uid} value={u.uid} className="bg-bg-secondary text-white">
+                            {u.displayName || u.email?.split("@")[0] || "User"} ({u.email})
+                          </option>
+                        ))}
+                    </select>
+                    <ChevronDown
+                      size={16}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Player name
+                  </label>
+                  <input
+                    type="text"
+                    value={newPlayerName}
+                    onChange={(e) => setNewPlayerName(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary placeholder:text-text-dim outline-none focus:border-brand"
+                    placeholder="e.g. Virat Kohli"
+                    required
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Player role
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(["batsman", "bowler", "all-rounder"] as const).map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        onClick={() => setNewPlayerRole(r)}
+                        className={`min-h-[44px] px-2 rounded-lg border text-xs font-semibold capitalize transition-colors ${newPlayerRole === r ? "bg-brand text-black border-brand" : "bg-bg-elevated text-text-secondary border-border-strong hover:text-text-primary"}`}
+                      >
+                        {r}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
-              <div className="flex gap-4 pt-4">
+              <div className="shrink-0 flex gap-3 px-5 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-border-main bg-bg-secondary">
                 <button
                   type="button"
                   onClick={() => setShowPlayerModal(null)}
                   disabled={isAddingPlayer}
-                  className="flex-1 py-3 border border-white/10 rounded-xl font-bold uppercase text-[10px] tracking-widest text-white hover:bg-white/5 disabled:opacity-50 transition-colors"
+                  className="flex-1 min-h-[44px] border border-border-strong rounded-lg font-medium text-sm text-text-primary hover:bg-bg-elevated disabled:opacity-50 transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={isAddingPlayer}
-                  className="flex-1 py-3 bg-brand text-black rounded-xl font-bold uppercase text-[10px] tracking-widest hover:bg-white disabled:opacity-50 transition-colors"
+                  className="flex-1 min-h-[44px] bg-brand text-black rounded-lg font-semibold text-sm hover:bg-brand-hover disabled:opacity-50 transition-colors"
                 >
-                  {isAddingPlayer ? "Adding..." : "Add Player"}
+                  {isAddingPlayer ? "Adding..." : "Add player"}
                 </button>
               </div>
             </form>
@@ -3264,157 +3575,198 @@ function TeamsSection({
 
       {/* Edit Team Modal */}
       {showEditTeamModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-sm">
           <motion.div
-            initial={{ opacity: 0, scale: 0.9 }}
+            initial={{ opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
-            className="bg-bg-secondary border border-white/10 rounded-3xl p-8 w-full max-w-md shadow-2xl"
+            transition={{ duration: 0.15 }}
+            className="bg-bg-secondary border border-border-strong rounded-xl w-full max-w-md max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Edit team branding"
           >
-            <h2 className="text-xl sm:text-2xl font-black uppercase mb-6 tracking-tighter text-white italic">
-              Edit Team Branding
-            </h2>
-            <form onSubmit={handleEditTeam} className="space-y-4">
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                  Team Name
-                </label>
-                <input
-                  type="text"
-                  value={editTeamName}
-                  onChange={(e) => setEditTeamName(e.target.value)}
-                  className="w-full px-4 py-3 bg-white/5 border border-white/5 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand"
-                  placeholder="e.g. Royal Challengers"
-                  required
-                />
-              </div>
-
-              <div className="grid grid-cols-3 gap-4">
-                <div className="col-span-1 space-y-2">
-                  <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                    Abbr.
+            <div className="shrink-0 flex items-center justify-between px-5 py-4 border-b border-border-main">
+              <h2 className="text-lg font-bold text-text-primary">
+                Edit team
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowEditTeamModal(null)}
+                aria-label="Close modal"
+                className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center hover:bg-bg-elevated rounded-lg text-text-secondary hover:text-text-primary transition-colors"
+              >
+                <X size={20} />
+              </button>
+            </div>
+            <form onSubmit={handleEditTeam} className="flex flex-col flex-1 min-h-0">
+              <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Team name
                   </label>
                   <input
                     type="text"
-                    value={editTeamShortName}
-                    onChange={(e) => setEditTeamShortName(e.target.value.toUpperCase().slice(0, 5))}
-                    className="w-full px-4 py-3 bg-white/5 border border-white/5 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand text-center"
-                    placeholder="RCB"
+                    value={editTeamName}
+                    onChange={(e) => setEditTeamName(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary placeholder:text-text-dim outline-none focus:border-brand"
+                    placeholder="e.g. Royal Challengers"
+                    required
                   />
                 </div>
-                <div className="col-span-2 space-y-2">
-                  <div className="flex items-center justify-between px-2">
-                    <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim">
-                      Team Logo
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-1 space-y-1.5">
+                    <label className="text-xs font-medium text-text-secondary block">
+                      Abbreviation
                     </label>
-                    <label className="text-[10px] font-black uppercase tracking-wider text-brand flex items-center gap-1 cursor-pointer hover:underline">
-                      <Camera size={12} />
-                      {uploadingEditLogo ? "Uploading..." : "Upload File"}
-                      <input
-                        type="file"
-                        className="hidden"
-                        accept="image/*"
-                        disabled={uploadingEditLogo}
-                        onChange={async (e) => {
-                          const file = e.target.files?.[0];
-                          if (file) {
-                            try {
-                              const compressedSrc = await compressAndResizeFile(file, 800, 0.85);
-                              setCropEditTeamLogo(compressedSrc);
-                            } catch (err) {
-                              const reader = new FileReader();
-                              reader.onload = (event) => {
-                                setCropEditTeamLogo(event.target?.result as string);
-                              };
-                              reader.readAsDataURL(file);
-                            }
-                          }
-                        }}
-                      />
-                    </label>
-                  </div>
-                  <div className="relative">
                     <input
-                      type="url"
-                      value={editTeamLogoUrl}
-                      onChange={(e) => setEditTeamLogoUrl(e.target.value)}
-                      className="w-full pl-4 pr-12 py-3 bg-white/5 border border-white/5 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand text-xs"
-                      placeholder="Or enter logo URL..."
+                      type="text"
+                      value={editTeamShortName}
+                      onChange={(e) => setEditTeamShortName(e.target.value.toUpperCase().slice(0, 5))}
+                      className="w-full min-h-[44px] px-3 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand sm:text-center"
+                      placeholder="RCB"
                     />
-                    {editTeamLogoUrl && (
-                      <div className="absolute right-2 top-1.5 w-9 h-9 rounded-lg overflow-hidden border border-white/10 shadow bg-white/5">
-                        <img 
-                          src={editTeamLogoUrl} 
-                          alt="Preview" 
-                          className="w-full h-full object-cover" 
-                          referrerPolicy="no-referrer"
+                  </div>
+                  <div className="sm:col-span-2 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-medium text-text-secondary">
+                        Team logo
+                      </label>
+                      <label className="text-xs font-medium text-brand flex items-center gap-1 cursor-pointer hover:underline">
+                        <Camera size={13} />
+                        {uploadingEditLogo ? "Uploading..." : "Upload"}
+                        <input
+                          type="file"
+                          className="hidden"
+                          accept="image/*"
+                          disabled={uploadingEditLogo}
+                          onChange={async (e) => {
+                            const file = e.target.files?.[0];
+                            if (file) {
+                              try {
+                                const compressedSrc = await compressAndResizeFile(file, 800, 0.85);
+                                setCropEditTeamLogo(compressedSrc);
+                              } catch (err) {
+                                const reader = new FileReader();
+                                reader.onload = (event) => {
+                                  setCropEditTeamLogo(event.target?.result as string);
+                                };
+                                reader.readAsDataURL(file);
+                              }
+                            }
+                          }}
                         />
+                      </label>
+                    </div>
+                    {isUploadedImageDataUrl(editTeamLogoUrl) ? (
+                      <div className="min-h-[44px] px-3 bg-bg-elevated border border-border-strong rounded-lg flex items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <img
+                            src={editTeamLogoUrl}
+                            alt="Team logo preview"
+                            width={32}
+                            height={32}
+                            className="w-8 h-8 rounded-md object-cover border border-border-strong bg-bg-main shrink-0"
+                          />
+                          <span className="text-sm text-text-primary truncate">Uploaded image</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setEditTeamLogoUrl("")}
+                          className="text-xs font-medium text-text-secondary hover:text-red-300 transition-colors shrink-0"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="relative">
+                        <input
+                          type="url"
+                          value={editTeamLogoUrl}
+                          onChange={(e) => setEditTeamLogoUrl(e.target.value)}
+                          className="w-full min-h-[44px] pl-3.5 pr-12 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary placeholder:text-text-dim outline-none focus:border-brand"
+                          placeholder="Or enter logo URL..."
+                        />
+                        {editTeamLogoUrl && (
+                          <div className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-md overflow-hidden border border-border-strong bg-bg-main">
+                            <img
+                              src={editTeamLogoUrl}
+                              alt="Preview"
+                              className="w-full h-full object-cover"
+                              referrerPolicy="no-referrer"
+                            />
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
                 </div>
-              </div>
 
-              {editTeamLogoUrl.trim() && (
-                <div className="flex items-center justify-center p-3 border border-white/5 bg-white/[0.02] rounded-2xl gap-3">
-                  <span className="text-[9px] font-bold uppercase tracking-widest text-text-dim">Preview:</span>
-                  <div className="w-10 h-10 rounded-xl overflow-hidden border border-white/20">
-                    <img 
-                      src={editTeamLogoUrl} 
-                      alt="Logo Preview" 
-                      className="w-full h-full object-cover" 
-                      onError={(e) => {
-                        (e.target as HTMLElement).style.display = 'none';
-                      }}
-                      referrerPolicy="no-referrer"
-                    />
+                {editTeamLogoUrl.trim() && (
+                  <div className="flex items-center justify-center p-3 border border-border-main bg-bg-main rounded-lg gap-3">
+                    <span className="text-xs font-medium text-text-secondary">
+                      {isUploadedImageDataUrl(editTeamLogoUrl) ? "Uploaded image" : "Preview"}
+                    </span>
+                    <div className="w-10 h-10 rounded-lg overflow-hidden border border-border-strong">
+                      <img
+                        src={editTeamLogoUrl}
+                        alt="Logo preview"
+                        className="w-full h-full object-cover"
+                        onError={(e) => {
+                          (e.target as HTMLElement).style.display = 'none';
+                        }}
+                        referrerPolicy="no-referrer"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Primary color
+                  </label>
+                  <div className="flex flex-wrap gap-2.5">
+                    {[
+                      "#98D22C",
+                      "#3B82F6",
+                      "#EF4444",
+                      "#F59E0B",
+                      "#10B981",
+                      "#EC4899",
+                      "#8B5CF6",
+                      "#14B8A6",
+                    ].map((color) => (
+                      <button
+                        key={color}
+                        type="button"
+                        onClick={() => setEditTeamColor(color)}
+                        aria-label={`Select color ${color}`}
+                        className={`w-9 h-9 rounded-full border-2 transition-transform ${
+                          editTeamColor === color
+                            ? "scale-110 border-white"
+                            : "border-transparent hover:scale-105"
+                        }`}
+                        style={{ backgroundColor: color }}
+                        title={color}
+                      />
+                    ))}
                   </div>
                 </div>
-              )}
-
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2 block">
-                  Primary Brand Color
-                </label>
-                <div className="flex flex-wrap gap-2.5 px-2">
-                  {[
-                    "#98D22C", // Brand Lime
-                    "#3B82F6", // Blue
-                    "#EF4444", // Red
-                    "#F59E0B", // Amber
-                    "#10B981", // Emerald
-                    "#EC4899", // Pink
-                    "#8B5CF6", // Violet
-                    "#14B8A6", // Teal
-                  ].map((color) => (
-                    <button
-                      key={color}
-                      type="button"
-                      onClick={() => setEditTeamColor(color)}
-                      className={`w-7 h-7 rounded-full border-2 transition-all ${
-                        editTeamColor === color
-                          ? "scale-110 border-white"
-                          : "border-transparent hover:scale-105"
-                      }`}
-                      style={{ backgroundColor: color }}
-                      title={color}
-                    />
-                  ))}
-                </div>
               </div>
 
-              <div className="flex gap-4 pt-4">
+              <div className="shrink-0 flex gap-3 px-5 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-border-main bg-bg-secondary">
                 <button
                   type="button"
                   onClick={() => setShowEditTeamModal(null)}
-                  className="flex-1 py-3 border border-white/10 rounded-xl font-bold uppercase text-[10px] tracking-widest text-white hover:bg-white/5"
+                  className="flex-1 min-h-[44px] border border-border-strong rounded-lg font-medium text-sm text-text-primary hover:bg-bg-elevated transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-3 bg-brand text-black rounded-xl font-bold uppercase text-[10px] tracking-widest hover:bg-white"
+                  className="flex-1 min-h-[44px] bg-brand text-black rounded-lg font-semibold text-sm hover:bg-brand-hover transition-colors"
                 >
-                  Save Changes
+                  Save changes
                 </button>
               </div>
             </form>
@@ -3424,30 +3776,37 @@ function TeamsSection({
 
       {/* Player Stats Modal */}
       {showStatsModal && (
-        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-4 bg-black/80 backdrop-blur-sm overflow-y-auto">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-black/80 backdrop-blur-sm">
           <motion.div
-            initial={{ opacity: 0, scale: 0.9 }}
+            initial={{ opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
-            className="bg-bg-secondary border border-white/10 rounded-3xl p-8 w-full max-w-2xl shadow-2xl my-8"
+            transition={{ duration: 0.15 }}
+            className="bg-bg-secondary border border-border-strong rounded-xl w-full max-w-2xl max-h-[92dvh] flex flex-col overflow-hidden shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Player statistics"
           >
-            <div className="flex justify-between items-center mb-6">
-              <div>
-                <h2 className="text-xl sm:text-2xl font-black uppercase tracking-tighter text-white italic">
-                  Player Statistics
+            <div className="shrink-0 flex justify-between items-center gap-3 px-5 py-4 border-b border-border-main">
+              <div className="min-w-0">
+                <h2 className="text-lg sm:text-xl font-bold text-text-primary">
+                  Player statistics
                 </h2>
-                <p className="text-[10px] font-bold uppercase tracking-widest text-brand mt-1">
+                <p className="text-xs font-medium text-brand truncate">
                   {showStatsModal.name}
                 </p>
               </div>
               <button
+                type="button"
                 onClick={() => setShowStatsModal(null)}
-                className="p-2 hover:bg-white/5 rounded-xl text-text-dim hover:text-white transition-all"
+                aria-label="Close modal"
+                className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center hover:bg-bg-elevated rounded-lg text-text-secondary hover:text-text-primary transition-colors shrink-0"
               >
-                <X size={24} />
+                <X size={20} />
               </button>
             </div>
 
-            <form onSubmit={handleUpdateStats} className="space-y-8">
+            <form onSubmit={handleUpdateStats} className="flex flex-col flex-1 min-h-0">
+              <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-6">
               {/* Radar Chart Section */}
               {(() => {
                 const getRadarData = (stats: any) => {
@@ -3483,34 +3842,23 @@ function TeamsSection({
                 const radarData = getRadarData(statsForm);
 
                 return (
-                  <div className="space-y-4">
-                    <h3 className="text-xs font-black uppercase tracking-widest text-text-dim italic border-b border-white/5 pb-2">
-                      Performance Profile
+                  <div className="space-y-3">
+                    <h3 className="text-sm font-semibold text-text-secondary border-b border-border-main pb-2">
+                      Performance profile
                     </h3>
-                    <div className="h-[250px] w-full bg-white/5 rounded-2xl border border-white/5 p-4 flex items-center justify-center">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <RadarChart cx="50%" cy="50%" outerRadius="70%" data={radarData}>
-                          <PolarGrid stroke="rgba(255,255,255,0.1)" />
-                          <PolarAngleAxis dataKey="subject" tick={{ fill: 'rgba(255,255,255,0.5)', fontSize: 10, fontWeight: 'bold' }} />
-                          <Radar name="Performance" dataKey="A" stroke="#f59e0b" fill="#f59e0b" fillOpacity={0.4} />
-                          <RechartsTooltip 
-                            contentStyle={{ backgroundColor: '#111', borderColor: 'rgba(255,255,255,0.1)', borderRadius: '1rem' }}
-                            itemStyle={{ color: '#f59e0b', fontWeight: 'bold' }}
-                            formatter={(value: number) => [`${Math.round(value)}/100`, "Rating"]}
-                          />
-                        </RadarChart>
-                      </ResponsiveContainer>
-                    </div>
+                    <Suspense fallback={<Loading label="Loading chart..." />}>
+                      <PlayerPerformanceRadar radarData={radarData} />
+                    </Suspense>
                   </div>
                 );
               })()}
 
               {/* General Section */}
-              <div className="space-y-4">
-                <h3 className="text-xs font-black uppercase tracking-widest text-text-dim italic border-b border-white/5 pb-2">
-                  General Stats
+              <div className="space-y-3">
+                <h3 className="text-sm font-semibold text-text-secondary border-b border-border-main pb-2">
+                  General stats
                 </h3>
-                <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+                <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
                   <StatInput
                     label="Matches Played"
                     value={statsForm.matchesPlayed}
@@ -3524,11 +3872,11 @@ function TeamsSection({
               </div>
 
               {/* Batting Section */}
-              <div className="space-y-4">
-                <h3 className="text-xs font-black uppercase tracking-widest text-brand italic border-b border-brand/20 pb-2">
-                  Batting Career Stats
+              <div className="space-y-3">
+                <h3 className="text-sm font-semibold text-brand border-b border-brand/20 pb-2">
+                  Batting career stats
                 </h3>
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                   <StatInput
                     label="Total Runs"
                     value={statsForm.totalRuns}
@@ -3625,11 +3973,11 @@ function TeamsSection({
               </div>
 
               {/* Bowling Section */}
-              <div className="space-y-4">
-                <h3 className="text-xs font-black uppercase tracking-widest text-blue-400 italic border-b border-blue-400/20 pb-2">
-                  Bowling Career Stats
+              <div className="space-y-3">
+                <h3 className="text-sm font-semibold text-blue-400 border-b border-blue-400/20 pb-2">
+                  Bowling career stats
                 </h3>
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                   <StatInput
                     label="Total Wickets"
                     value={statsForm.totalWickets}
@@ -3724,10 +4072,10 @@ function TeamsSection({
               </div>
 
               {/* Match Logs Section */}
-              <div className="space-y-4">
-                <div className="flex items-center justify-between border-b border-white/5 pb-2">
-                  <h3 className="text-xs font-black uppercase tracking-widest text-emerald-400 italic">
-                    Match Logs
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2 border-b border-border-main pb-2">
+                  <h3 className="text-sm font-semibold text-emerald-400">
+                    Match logs
                   </h3>
                   {isOrganizer && (
                     <button
@@ -3752,18 +4100,18 @@ function TeamsSection({
                           ],
                         })
                       }
-                      className="text-[9px] font-bold uppercase tracking-widest text-emerald-400 hover:text-white transition-colors bg-emerald-400/10 px-3 py-1.5 rounded-lg"
+                      className="min-h-[36px] text-xs font-semibold text-emerald-400 hover:text-white transition-colors bg-emerald-400/10 px-3 rounded-lg"
                     >
-                      + Add Match Log
+                      + Add log
                     </button>
                   )}
                 </div>
                 {statsForm.matchLogs.length > 0 ? (
-                  <div className="space-y-4 max-h-[300px] overflow-y-auto pr-2 custom-scrollbar">
+                  <div className="space-y-3">
                     {statsForm.matchLogs.map((log: any, idx: number) => (
                       <div
                         key={idx}
-                        className="p-4 bg-white/5 rounded-2xl border border-white/5 space-y-4 relative group"
+                        className="p-3.5 bg-bg-main rounded-xl border border-border-main space-y-3 relative group"
                       >
                         {isOrganizer && (
                           <button
@@ -3776,12 +4124,13 @@ function TeamsSection({
                                 ),
                               })
                             }
-                            className="absolute top-4 right-4 w-6 h-6 flex items-center justify-center bg-red-500/10 text-red-500 hover:bg-red-500 hover:text-white rounded-md transition-all opacity-0 group-hover:opacity-100"
+                            aria-label="Remove match log"
+                            className="absolute top-2.5 right-2.5 min-w-[32px] min-h-[32px] flex items-center justify-center bg-red-500/10 text-red-400 hover:bg-red-500 hover:text-white rounded-lg transition-colors"
                           >
-                            <X size={12} />
+                            <X size={14} />
                           </button>
                         )}
-                        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 pr-8 md:pr-0">
                           <StatInput
                             label="Opponent"
                             value={log.opponent}
@@ -3898,26 +4247,27 @@ function TeamsSection({
                     ))}
                   </div>
                 ) : (
-                  <p className="text-[10px] text-white/40 uppercase tracking-widest text-center py-8 font-bold border border-white/5 border-dashed rounded-2xl">
+                  <p className="text-xs text-text-secondary text-center py-8 border border-border-main border-dashed rounded-xl">
                     No match logs recorded
                   </p>
                 )}
               </div>
+              </div>
 
-              <div className="flex gap-4 pt-4 border-t border-white/5">
+              <div className="shrink-0 flex gap-3 px-5 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-border-main bg-bg-secondary">
                 <button
                   type="button"
                   onClick={() => setShowStatsModal(null)}
-                  className="flex-1 py-4 bg-white/5 border border-white/10 rounded-2xl font-bold uppercase text-[10px] tracking-widest text-white hover:bg-white/10 transition-all"
+                  className="flex-1 min-h-[44px] bg-bg-elevated border border-border-strong rounded-lg font-medium text-sm text-text-primary hover:bg-border-strong transition-colors"
                 >
                   Close
                 </button>
                 {isOrganizer && (
                   <button
                     type="submit"
-                    className="flex-1 py-4 bg-brand text-black rounded-2xl font-black uppercase italic tracking-widest text-[10px] hover:bg-white transition-all shadow-lg shadow-brand/20"
+                    className="flex-1 min-h-[44px] bg-brand text-black rounded-lg font-semibold text-sm hover:bg-brand-hover transition-colors"
                   >
-                    Save Statistics
+                    Save statistics
                   </button>
                 )}
               </div>
@@ -3927,42 +4277,44 @@ function TeamsSection({
       )}
       <AnimatePresence>
         {confirmDeleteTeam && (
-          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+          <div className="fixed inset-0 z-[60] flex items-center justify-center p-3 sm:p-4">
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              className="absolute inset-0 bg-black/90 backdrop-blur-md"
+              className="absolute inset-0 bg-black/85 backdrop-blur-sm"
               onClick={() => setConfirmDeleteTeam(null)}
             />
             <motion.div
-              initial={{ opacity: 0, scale: 0.9, y: 20 }}
+              initial={{ opacity: 0, scale: 0.96, y: 12 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.9, y: 20 }}
-              className="relative bg-bg-secondary border border-white/10 rounded-[2.5rem] p-10 w-full max-w-sm shadow-2xl text-center space-y-6"
+              exit={{ opacity: 0, scale: 0.96, y: 12 }}
+              transition={{ duration: 0.15 }}
+              className="relative bg-bg-secondary border border-border-strong rounded-xl p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] w-full max-w-sm max-h-[90dvh] overflow-y-auto shadow-2xl text-center space-y-5"
+              role="dialog"
+              aria-modal="true"
             >
-              <div className="w-20 h-20 bg-red-500/10 text-red-500 rounded-full flex items-center justify-center mx-auto mb-4">
-                <Trash2 size={40} />
+              <div className="w-14 h-14 bg-red-500/10 text-red-400 rounded-full flex items-center justify-center mx-auto">
+                <Trash2 size={28} />
               </div>
-              <div className="space-y-2">
-                <h2 className="text-xl sm:text-2xl font-black uppercase tracking-tighter text-white italic">
-                  Delete Team?
+              <div className="space-y-1.5">
+                <h2 className="text-lg font-bold text-text-primary">
+                  Delete team?
                 </h2>
-                <p className="text-text-dim text-[10px] font-bold uppercase tracking-widest leading-relaxed">
-                  This action is permanent and will remove all players from this
-                  team.
+                <p className="text-text-secondary text-sm leading-relaxed">
+                  This action is permanent and will remove all players from this team.
                 </p>
               </div>
-              <div className="flex flex-col gap-3 pt-4">
+              <div className="flex flex-col gap-2.5 pt-1">
                 <button
                   onClick={handleDeleteTeam}
-                  className="w-full py-4 bg-red-500 text-white rounded-2xl font-black uppercase italic tracking-widest hover:bg-red-600 transition-colors"
+                  className="w-full min-h-[44px] bg-red-500 text-white rounded-lg font-semibold text-sm hover:bg-red-600 transition-colors"
                 >
-                  Confirm Delete
+                  Confirm delete
                 </button>
                 <button
                   onClick={() => setConfirmDeleteTeam(null)}
-                  className="w-full py-4 text-[10px] font-bold uppercase tracking-widest text-text-dim hover:text-white"
+                  className="w-full min-h-[44px] text-sm font-medium text-text-secondary hover:text-text-primary hover:bg-bg-elevated rounded-lg transition-colors"
                 >
                   Cancel
                 </button>
@@ -3975,45 +4327,48 @@ function TeamsSection({
       {/* Delete Player Confirmation Modal */}
       <AnimatePresence>
         {confirmDeletePlayer && (
-          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+          <div className="fixed inset-0 z-[60] flex items-center justify-center p-3 sm:p-4">
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              className="absolute inset-0 bg-black/90 backdrop-blur-md"
+              className="absolute inset-0 bg-black/85 backdrop-blur-sm"
               onClick={() => setConfirmDeletePlayer(null)}
             />
             <motion.div
-              initial={{ opacity: 0, scale: 0.9, y: 20 }}
+              initial={{ opacity: 0, scale: 0.96, y: 12 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.9, y: 20 }}
-              className="relative bg-bg-secondary border border-white/10 rounded-[2.5rem] p-10 w-full max-w-sm shadow-2xl text-center space-y-6"
+              exit={{ opacity: 0, scale: 0.96, y: 12 }}
+              transition={{ duration: 0.15 }}
+              className="relative bg-bg-secondary border border-border-strong rounded-xl p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] w-full max-w-sm max-h-[90dvh] overflow-y-auto shadow-2xl text-center space-y-5"
+              role="dialog"
+              aria-modal="true"
             >
-              <div className="w-20 h-20 bg-red-500/10 text-red-500 rounded-full flex items-center justify-center mx-auto mb-4">
-                <UserMinus size={40} />
+              <div className="w-14 h-14 bg-red-500/10 text-red-400 rounded-full flex items-center justify-center mx-auto">
+                <UserMinus size={28} />
               </div>
-              <div className="space-y-2">
-                <h2 className="text-xl sm:text-2xl font-black uppercase tracking-tighter text-white italic">
-                  Remove Player?
+              <div className="space-y-1.5">
+                <h2 className="text-lg font-bold text-text-primary">
+                  Remove player?
                 </h2>
-                <p className="text-text-dim text-[10px] font-bold uppercase tracking-widest leading-relaxed">
+                <p className="text-text-secondary text-sm leading-relaxed">
                   Are you sure you want to remove{" "}
-                  <span className="text-white">
+                  <span className="text-text-primary font-semibold">
                     {confirmDeletePlayer.player.name}
                   </span>{" "}
                   from the team?
                 </p>
               </div>
-              <div className="flex flex-col gap-3 pt-4">
+              <div className="flex flex-col gap-2.5 pt-1">
                 <button
                   onClick={handleDeletePlayer}
-                  className="w-full py-4 bg-red-500 text-white rounded-2xl font-black uppercase italic tracking-widest hover:bg-red-600 transition-colors"
+                  className="w-full min-h-[44px] bg-red-500 text-white rounded-lg font-semibold text-sm hover:bg-red-600 transition-colors"
                 >
-                  Confirm Removal
+                  Confirm removal
                 </button>
                 <button
                   onClick={() => setConfirmDeletePlayer(null)}
-                  className="w-full py-4 text-[10px] font-bold uppercase tracking-widest text-text-dim hover:text-white"
+                  className="w-full min-h-[44px] text-sm font-medium text-text-secondary hover:text-text-primary hover:bg-bg-elevated rounded-lg transition-colors"
                 >
                   Cancel
                 </button>
@@ -4026,48 +4381,51 @@ function TeamsSection({
       {/* Invite User Modal */}
       <AnimatePresence>
         {showInviteModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4">
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              className="absolute inset-0 bg-black/90 backdrop-blur-md"
+              className="absolute inset-0 bg-black/85 backdrop-blur-sm"
               onClick={() => setShowInviteModal(null)}
             />
             <motion.div
-              initial={{ opacity: 0, scale: 0.9, y: 20 }}
+              initial={{ opacity: 0, scale: 0.96, y: 12 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.9, y: 20 }}
-              className="relative bg-bg-secondary border border-white/10 rounded-3xl p-8 w-full max-w-sm shadow-2xl space-y-6"
+              exit={{ opacity: 0, scale: 0.96, y: 12 }}
+              transition={{ duration: 0.15 }}
+              className="relative bg-bg-secondary border border-border-strong rounded-xl p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] w-full max-w-sm max-h-[90dvh] overflow-y-auto shadow-2xl space-y-5"
+              role="dialog"
+              aria-modal="true"
             >
-              <h2 className="text-lg sm:text-xl font-black uppercase mb-6 tracking-tighter text-white italic">
-                Invite User
+              <h2 className="text-lg font-bold text-text-primary">
+                Invite user
               </h2>
               <form onSubmit={handleInviteUser} className="space-y-4">
-                <div className="space-y-2">
-                  <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                    User Email
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    User email
                   </label>
                   <input
                     type="email"
                     value={inviteEmail}
                     onChange={(e) => setInviteEmail(e.target.value)}
-                    className="w-full px-4 py-3 bg-white/5 border border-white/5 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand"
+                    className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary placeholder:text-text-dim outline-none focus:border-brand"
                     placeholder="user@example.com"
                     required
                   />
                 </div>
-                <div className="flex gap-4 pt-4">
+                <div className="flex gap-3 pt-2">
                   <button
                     type="button"
                     onClick={() => setShowInviteModal(null)}
-                    className="flex-1 py-3 border border-white/10 rounded-xl font-bold uppercase text-[10px] tracking-widest text-white hover:bg-white/5"
+                    className="flex-1 min-h-[44px] border border-border-strong rounded-lg font-medium text-sm text-text-primary hover:bg-bg-elevated transition-colors"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
-                    className="flex-1 py-3 bg-brand text-black rounded-xl font-bold uppercase text-[10px] tracking-widest hover:bg-white"
+                    className="flex-1 min-h-[44px] bg-brand text-black rounded-lg font-semibold text-sm hover:bg-brand-hover transition-colors"
                   >
                     Invite
                   </button>
@@ -4081,129 +4439,140 @@ function TeamsSection({
       {/* Invite & Notify User Modal */}
       <AnimatePresence>
         {showShareNotificationModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4">
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              className="absolute inset-0 bg-black/90 backdrop-blur-md"
+              className="absolute inset-0 bg-black/85 backdrop-blur-sm"
               onClick={() => setShowShareNotificationModal(null)}
             />
             <motion.div
-              initial={{ opacity: 0, scale: 0.9, y: 20 }}
+              initial={{ opacity: 0, scale: 0.96, y: 12 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.9, y: 20 }}
-              className="relative bg-bg-secondary border border-white/10 rounded-3xl p-8 w-full max-w-sm shadow-2xl space-y-6"
+              exit={{ opacity: 0, scale: 0.96, y: 12 }}
+              transition={{ duration: 0.15 }}
+              className="relative bg-bg-secondary border border-border-strong rounded-xl w-full max-w-sm max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl"
+              role="dialog"
+              aria-modal="true"
             >
-              <button
-                onClick={() => setShowShareNotificationModal(null)}
-                className="absolute top-6 right-6 p-2 bg-white/5 hover:bg-white/10 rounded-xl text-text-dim hover:text-white transition-all"
-              >
-                <X size={18} />
-              </button>
-
-              <div>
-                <h2 className="text-xl sm:text-2xl font-black uppercase tracking-tighter text-brand italic">
-                  Share & Invite
-                </h2>
-                <p className="text-xs text-text-dim mt-1">
-                  Invite players to join <span className="text-white font-bold">{showShareNotificationModal.teamName}</span>.
-                </p>
-              </div>
-
-              {/* Option A: Copy invite link directly */}
-              <div className="space-y-2 border-b border-white/5 pb-6">
-                <label className="text-[10px] font-black uppercase tracking-widest text-text-dim px-1 block">
-                  Copy Shareable Join Link
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    readOnly
-                    onClick={(e) => (e.target as HTMLInputElement).select()}
-                    value={getShareableUrl(`${window.location.pathname}?joinTeam=${showShareNotificationModal.teamId}`)}
-                    className="flex-1 px-4 py-2.5 bg-white/5 border border-white/5 rounded-xl text-xs text-white/60 outline-none select-all truncate font-mono"
-                  />
-                  <button
-                    onClick={handleCopyLinkLocal}
-                    className={`px-4 rounded-xl font-bold uppercase text-[10px] tracking-widest transition-all shrink-0 flex items-center gap-1.5 border ${
-                      copiedLinkShareModal
-                        ? "bg-green-500 text-white border-green-500"
-                        : "bg-white/5 text-white border-white/10 hover:bg-white/10"
-                    }`}
-                  >
-                    {copiedLinkShareModal ? (
-                      <>
-                        <Check size={12} /> Copied
-                      </>
-                    ) : (
-                      <>
-                        <Link2 size={12} /> Copy
-                      </>
-                    )}
-                  </button>
+              <div className="shrink-0 flex items-start justify-between gap-2 px-5 py-4 border-b border-border-main">
+                <div className="min-w-0">
+                  <h2 className="text-lg font-bold text-text-primary">
+                    Share and invite
+                  </h2>
+                  <p className="text-xs text-text-secondary mt-0.5 truncate">
+                    Invite players to join <span className="text-brand font-semibold">{showShareNotificationModal.teamName}</span>
+                  </p>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setShowShareNotificationModal(null)}
+                  aria-label="Close modal"
+                  className="min-w-[44px] min-h-[44px] -mr-2 -mt-1 flex items-center justify-center hover:bg-bg-elevated rounded-lg text-text-secondary hover:text-text-primary transition-colors shrink-0"
+                >
+                  <X size={20} />
+                </button>
               </div>
 
-              {/* Option B: Choose user from list to send in-app notification */}
-              <form onSubmit={handleSendShareNotification} className="space-y-4">
-                <div className="space-y-2">
-                  <label className="text-[10px] font-black uppercase tracking-widest text-text-dim px-1 block">
-                    Choose User to Notify In-App
+              <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-5">
+                {/* Option A: Copy invite link directly */}
+                <div className="space-y-2 border-b border-border-main pb-5">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Shareable join link
                   </label>
-                  
-                  {/* Search Bar */}
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      onClick={(e) => (e.target as HTMLInputElement).select()}
+                      value={getShareableUrl(`${window.location.pathname}?joinTeam=${showShareNotificationModal.teamId}`)}
+                      className="flex-1 min-w-0 min-h-[44px] px-3 bg-bg-elevated border border-border-strong rounded-lg text-xs text-text-secondary outline-none select-all truncate font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleCopyLinkLocal}
+                      className={`min-h-[44px] px-3.5 rounded-lg font-semibold text-xs transition-colors shrink-0 flex items-center gap-1.5 border ${
+                        copiedLinkShareModal
+                          ? "bg-emerald-500 text-black border-emerald-500"
+                          : "bg-bg-elevated text-text-primary border-border-strong hover:bg-border-strong"
+                      }`}
+                    >
+                      {copiedLinkShareModal ? (
+                        <>
+                          <Check size={14} /> Copied
+                        </>
+                      ) : (
+                        <>
+                          <Link2 size={14} /> Copy
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Option B: Choose user from list to send in-app notification */}
+                <form id="notify-user-form" onSubmit={handleSendShareNotification} className="space-y-3">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Notify registered user in-app
+                  </label>
                   <input
                     type="text"
                     placeholder="Search users by name or email..."
                     value={searchVal}
                     onChange={(e) => setSearchVal(e.target.value)}
-                    className="w-full px-4 py-2.5 bg-white/5 border border-white/10 rounded-xl text-xs text-white placeholder:text-text-dim/40 outline-none focus:ring-2 focus:ring-brand"
+                    className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary placeholder:text-text-dim outline-none focus:border-brand"
                   />
+                  <div className="relative">
+                    <select
+                      value={selectedNotifyUser}
+                      onChange={(e) => setSelectedNotifyUser(e.target.value)}
+                      required
+                      aria-label="Select user to notify"
+                      className="w-full min-h-[44px] appearance-none pl-3.5 pr-10 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand cursor-pointer"
+                    >
+                      <option value="" className="bg-bg-secondary text-text-dim">
+                        Select user
+                      </option>
+                      {appUsers
+                        .filter((u) => {
+                          const term = searchVal.toLowerCase();
+                          return (
+                            (u.displayName || "").toLowerCase().includes(term) ||
+                            (u.email || "").toLowerCase().includes(term)
+                          );
+                        })
+                        .map((u) => (
+                          <option key={u.uid} value={u.uid} className="bg-bg-secondary text-white">
+                            {u.displayName || u.email?.split("@")[0] || "User"} ({u.email})
+                          </option>
+                        ))}
+                    </select>
+                    <ChevronDown
+                      size={16}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+                    />
+                  </div>
+                </form>
+              </div>
 
-                  {/* HTML Select box with custom styles */}
-                  <select
-                    value={selectedNotifyUser}
-                    onChange={(e) => setSelectedNotifyUser(e.target.value)}
-                    required
-                    className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-xs text-white outline-none focus:ring-2 focus:ring-brand cursor-pointer"
-                  >
-                    <option value="" className="bg-bg-secondary text-text-dim">
-                      -- Select User --
-                    </option>
-                    {appUsers
-                      .filter((u) => {
-                        const term = searchVal.toLowerCase();
-                        return (
-                          (u.displayName || "").toLowerCase().includes(term) ||
-                          (u.email || "").toLowerCase().includes(term)
-                        );
-                      })
-                      .map((u) => (
-                        <option key={u.uid} value={u.uid} className="bg-bg-secondary text-white">
-                          {u.displayName || u.email?.split("@")[0] || "User"} ({u.email})
-                        </option>
-                      ))}
-                  </select>
-                </div>
-
-                <div className="flex gap-4 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowShareNotificationModal(null)}
-                    className="flex-grow py-3 border border-white/10 rounded-xl font-bold uppercase text-[10px] tracking-widest text-white hover:bg-white/5"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={sendingNotification || !selectedNotifyUser}
-                    className="flex-grow py-3 bg-brand disabled:bg-brand/40 text-black disabled:text-black/50 rounded-xl font-bold uppercase text-[10px] tracking-widest hover:bg-white transition-all disabled:pointer-events-none"
-                  >
-                    {sendingNotification ? "Sending..." : "Notify User"}
-                  </button>
-                </div>
-              </form>
+              <div className="shrink-0 flex gap-3 px-5 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-border-main bg-bg-secondary">
+                <button
+                  type="button"
+                  onClick={() => setShowShareNotificationModal(null)}
+                  className="flex-1 min-h-[44px] border border-border-strong rounded-lg font-medium text-sm text-text-primary hover:bg-bg-elevated transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  form="notify-user-form"
+                  disabled={sendingNotification || !selectedNotifyUser}
+                  className="flex-1 min-h-[44px] bg-brand disabled:opacity-50 text-black rounded-lg font-semibold text-sm hover:bg-brand-hover transition-colors disabled:pointer-events-none"
+                >
+                  {sendingNotification ? "Sending..." : "Notify user"}
+                </button>
+              </div>
             </motion.div>
           </div>
         )}
@@ -4217,12 +4586,19 @@ function MatchDetailsModal({
   balls,
   loading,
   onClose,
+  matchNumber,
+  teams = [],
+  defaultOvers,
 }: {
   match: any;
   balls: any[];
   loading: boolean;
   onClose: () => void;
+  matchNumber?: number;
+  teams?: any[];
+  defaultOvers?: number;
 }) {
+  const awaitingFinalization = isMatchAwaitingFinalization(match, teams, defaultOvers);
   const [activeTab, setActiveTab] = React.useState<
     "scorecard" | "stats" | "summary" | "timeline" | "players"
   >("scorecard");
@@ -4250,8 +4626,7 @@ function MatchDetailsModal({
         };
       }
 
-      const isExtraBall = ball.extraType === "wide" || ball.extraType === "nb";
-      if (!isExtraBall) {
+      if (countsAsBallFaced(ball)) {
         batsmenMap[strikerId].balls += 1;
       }
 
@@ -4305,12 +4680,12 @@ function MatchDetailsModal({
         };
       }
 
-      if (!isExtraBall) {
+      if (isLegalBall(ball)) {
         bowlersMap[bowlerId].balls += 1;
       }
 
       // Runs conceded: Includes extras except byes/leg-byes
-      if (ball.extraType !== "bye" && ball.extraType !== "lb") {
+      if (ball.extraType !== "bye" && ball.extraType !== "b" && ball.extraType !== "lb" && ball.extraType !== "legbye") {
         const totalConceded = (ball.runs || 0) + (ball.extra || 0);
         bowlersMap[bowlerId].runs += totalConceded;
         if (totalConceded === 0) bowlersMap[bowlerId].dots += 1;
@@ -4411,10 +4786,10 @@ function MatchDetailsModal({
       if (ball.runs === 6) team.sixes += 1;
       if (ball.extraType) {
         team.totalExtras += ball.extra || 0;
-        if (ball.extraType === "wd") team.extras.wd += ball.extra || 0;
+        if (ball.extraType === "wd" || ball.extraType === "wide") team.extras.wd += ball.extra || 0;
         if (ball.extraType === "nb") team.extras.nb += ball.extra || 0;
-        if (ball.extraType === "b") team.extras.b += ball.extra || 0;
-        if (ball.extraType === "lb") team.extras.lb += ball.extra || 0;
+        if (ball.extraType === "b" || ball.extraType === "bye") team.extras.b += ball.extra || 0;
+        if (ball.extraType === "lb" || ball.extraType === "legbye") team.extras.lb += ball.extra || 0;
       }
     });
 
@@ -4423,110 +4798,116 @@ function MatchDetailsModal({
 
   return (
     <div
-      className="fixed inset-0 z-[100] flex items-start justify-center p-4 bg-black/90 backdrop-blur-xl overflow-y-auto"
+      className="fixed inset-0 z-[100] flex items-center justify-center p-2 sm:p-4 bg-black/85 backdrop-blur-sm"
       onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label={awaitingFinalization ? "Scorecard" : match.status === "live" ? "Live scorecard" : "Match details"}
     >
-      <button
-        onClick={onClose}
-        className="fixed top-6 right-6 z-[110] p-4 bg-black/50 hover:bg-brand hover:text-black border border-white/10 hover:border-brand rounded-full text-white backdrop-blur-md transition-all shadow-2xl opacity-70 hover:opacity-100"
-      >
-        <X size={24} />
-      </button>
-
       <motion.div
-        initial={{ opacity: 0, scale: 0.95, y: 30 }}
+        initial={{ opacity: 0, scale: 0.96, y: 12 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
+        transition={{ duration: 0.15 }}
         onClick={(e) => e.stopPropagation()}
-        className="bg-bg-secondary border border-white/10 rounded-[3rem] p-6 md:p-12 w-full max-w-5xl shadow-[0_35px_60px_-15px_rgba(0,0,0,0.6)] my-8 relative overflow-hidden mt-24 md:mt-12"
+        className="bg-bg-secondary border border-border-strong rounded-xl w-full max-w-5xl max-h-[92dvh] flex flex-col overflow-hidden shadow-2xl relative"
       >
-        <div className="absolute top-0 right-0 w-96 h-96 bg-brand/5 blur-[120px] rounded-full -mr-48 -mt-48" />
-
-        <div className="flex justify-between items-start mb-10 relative z-10">
-          <div>
-            <div className="flex items-center gap-3 mb-2">
-              <div className="w-1.5 h-10 bg-brand rounded-full" />
-              <h2 className="text-[20px] leading-[24px] sm:text-4xl sm:leading-none font-black uppercase tracking-tighter text-white italic">
-                {match.status === "live"
-                  ? "Live Match Center"
-                  : "Match Analytics"}
-              </h2>
-              {match.status === "live" && (
-                <div className="px-3 py-1 bg-red-600/10 border border-red-600/20 rounded-full flex items-center gap-2">
-                  <div className="w-1.5 h-1.5 bg-red-600 rounded-full animate-pulse" />
-                  <span className="text-[9px] font-black uppercase text-red-500 tracking-widest italic">
-                    Live Sync
+        <div className="shrink-0 px-4 sm:px-6 pt-4 sm:pt-5 border-b border-border-main">
+          <div className="flex justify-between items-start gap-3 mb-4">
+            <div className="min-w-0">
+              <div className="flex items-center flex-wrap gap-2 mb-1">
+                {matchNumber && (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-bg-elevated border border-border-strong text-xs font-semibold text-text-secondary tabular-nums">
+                    Match {matchNumber}
+                  </span>
+                )}
+                <h2 className="text-lg md:text-xl font-bold text-text-primary">
+                  {awaitingFinalization ? "Scorecard" : match.status === "live" ? "Live scorecard" : "Match details"}
+                </h2>
+                {awaitingFinalization ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-amber-500/15 border border-amber-500/30 rounded-full text-xs font-semibold text-amber-400">
+                    <span className="w-1.5 h-1.5 bg-amber-400 rounded-full" />
+                    Awaiting finalization
+                  </span>
+                ) : match.status === "live" ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-red-500/15 border border-red-500/30 rounded-full text-xs font-semibold text-red-400">
+                    <span className="w-1.5 h-1.5 bg-red-500 rounded-full animate-pulse" />
+                    Live
+                  </span>
+                ) : null}
+              </div>
+              <p className="text-sm font-medium text-text-secondary truncate">
+                {match.teamAName} <span className="text-brand">vs</span> {match.teamBName}
+              </p>
+              {awaitingFinalization && (
+                <p className="mt-1.5 text-sm font-semibold text-amber-300">
+                  {getMatchResultText(match, teams)}
+                </p>
+              )}
+              {match.status === "completed" && match.potmName && (
+                <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-amber-500/10 border border-amber-500/25 rounded-full">
+                  <Trophy size={12} className="text-amber-400" />
+                  <span className="text-xs font-medium text-amber-400">
+                    Player of the match: {match.potmName}
                   </span>
                 </div>
               )}
             </div>
-            <p className="text-[11px] font-bold uppercase tracking-[0.3em] text-text-dim ml-4">
-              {match.teamAName} <span className="text-brand">Vs</span>{" "}
-              {match.teamBName}
-            </p>
-            {match.status === "completed" && match.potmName && (
-               <div className="ml-4 mt-2 inline-flex items-center gap-1.5 px-3 py-1 bg-amber-500/10 border border-amber-500/20 rounded-full">
-                 <Trophy size={10} className="text-amber-500" />
-                 <span className="text-[9px] font-black uppercase text-amber-500 tracking-[0.2em] italic">POTM: {match.potmName}</span>
-               </div>
-            )}
-          </div>
-          <button
-            onClick={onClose}
-            className="p-3 bg-white/5 hover:bg-white/10 rounded-2xl text-text-dim hover:text-white transition-all"
-          >
-            <X size={24} />
-          </button>
-        </div>
-
-        <div className="flex gap-4 md:gap-8 mb-10 border-b border-white/5 relative z-10 overflow-x-auto no-scrollbar">
-          {[
-            {
-              id: "scorecard",
-              label: "Scorecard",
-              icon: <BarChart2 size={14} />,
-            },
-            { id: "stats", label: "Stats", icon: <Activity size={14} /> },
-            { id: "players", label: "Players", icon: <Users size={14} /> },
-            { id: "summary", label: "Impact", icon: <Trophy size={14} /> },
-            {
-              id: "timeline",
-              label: match.status === "live" ? "Commentary" : "Timeline",
-              icon: <Calendar size={14} />,
-            },
-          ].map((tab) => (
             <button
-              key={tab.id}
-              onClick={() => setActiveTab(tab.id as any)}
-              className={`flex items-center gap-2 text-[10px] font-black uppercase tracking-widest italic transition-all pb-4 border-b-2 shrink-0 ${activeTab === tab.id ? "border-brand text-brand" : "border-transparent text-text-dim hover:text-white"}`}
+              type="button"
+              onClick={onClose}
+              aria-label="Close match details"
+              className="min-w-[44px] min-h-[44px] -mr-2 -mt-1 flex items-center justify-center bg-bg-elevated/60 hover:bg-bg-elevated rounded-lg text-text-secondary hover:text-text-primary transition-colors shrink-0"
             >
-              {tab.icon} {tab.label}
+              <X size={20} />
             </button>
-          ))}
+          </div>
+
+          <div className="flex gap-2 sm:gap-6 overflow-x-auto no-scrollbar -mb-px">
+            {[
+              { id: "scorecard", label: "Scorecard", icon: <BarChart2 size={15} /> },
+              { id: "stats", label: "Stats", icon: <Activity size={15} /> },
+              { id: "players", label: "Players", icon: <Users size={15} /> },
+              { id: "summary", label: "Impact", icon: <Trophy size={15} /> },
+              {
+                id: "timeline",
+                label: match.status === "live" ? "Commentary" : "Timeline",
+                icon: <Calendar size={15} />,
+              },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => setActiveTab(tab.id as any)}
+                className={`flex items-center gap-1.5 min-h-[44px] px-2 text-sm font-medium transition-colors border-b-2 shrink-0 whitespace-nowrap ${
+                  activeTab === tab.id
+                    ? "border-brand text-brand"
+                    : "border-transparent text-text-secondary hover:text-text-primary"
+                }`}
+              >
+                {tab.icon} {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
 
-        <div className="relative z-10">
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6 pb-[max(1.25rem,env(safe-area-inset-bottom))]">
           {loading ? (
-            <div className="py-24 flex flex-col items-center gap-4">
-              <div className="w-16 h-16 border-4 border-brand border-t-transparent rounded-full animate-spin"></div>
-              <p className="text-[10px] font-black uppercase tracking-[0.5em] text-text-dim animate-pulse">
-                Syncing Match Data
+            <div className="py-20 flex flex-col items-center gap-3">
+              <div className="w-10 h-10 border-4 border-brand border-t-transparent rounded-full animate-spin"></div>
+              <p className="text-sm font-medium text-text-secondary">
+                Loading match data...
               </p>
             </div>
           ) : (
-            <div className="space-y-12">
+            <div className="space-y-8">
               {activeTab === "scorecard" && (
-                <div className="space-y-16 max-h-[60vh] overflow-y-auto pr-4 custom-scrollbar">
+                <div className="space-y-8">
                   {match.status === "completed" && (
                     <motion.div
-                      initial={{ opacity: 0, y: 10 }}
+                      initial={{ opacity: 0, y: 8 }}
                       animate={{ opacity: 1, y: 0 }}
-                      className="p-8 bg-brand text-black rounded-[2rem] text-center font-black uppercase italic tracking-widest text-xl shadow-2xl shadow-brand/20"
+                      className="p-4 sm:p-5 bg-brand text-black rounded-xl text-center font-bold text-base sm:text-lg"
                     >
-                      {match.score.teamA.runs > match.score.teamB.runs
-                        ? `${match.teamAName} won by ${match.score.teamA.runs - match.score.teamB.runs} runs`
-                        : match.score.teamB.runs > match.score.teamA.runs
-                          ? `${match.teamBName} won by ${10 - match.score.teamB.wickets} wickets`
-                          : "Match Tied"}
+                      {getMatchResultText(match, teams)}
                     </motion.div>
                   )}
 
@@ -4555,103 +4936,83 @@ function MatchDetailsModal({
                       return null;
 
                     return (
-                      <div key={`innings-${t.innings}`} className="space-y-8">
-                        <div className="flex items-end justify-between border-b-2 border-white/5 pb-4">
-                          <div>
-                            <div className="text-[10px] font-black uppercase tracking-widest text-brand mb-1">
+                      <div key={`innings-${t.innings}`} className="space-y-5">
+                        <div className="flex flex-wrap items-end justify-between gap-3 border-b border-border-main pb-3">
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-brand mb-0.5">
                               Innings {t.innings}
                             </div>
-                            <h3 className="text-2xl sm:text-3xl font-black uppercase text-white italic tracking-tight">
+                            <h3 className="text-xl sm:text-2xl font-bold text-text-primary truncate">
                               {t.name}
                             </h3>
                           </div>
-                          <div className="text-right">
-                            <div className="text-3xl sm:text-4xl font-black italic text-white tracking-tighter">
+                          <div className="text-right shrink-0">
+                            <div className="text-2xl sm:text-3xl font-bold text-text-primary tabular-nums">
                               {t.score.runs}
-                              <span className="text-brand text-2xl">/</span>
+                              <span className="text-brand">/</span>
                               {t.score.wickets}
                             </div>
-                            <div className="text-[10px] font-mono text-text-dim uppercase tracking-widest">
-                              ({t.score.overs} Overs)
+                            <div className="text-xs text-text-secondary tabular-nums">
+                              {formatOversLabel(t.score.overs)}
                             </div>
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-1 gap-12">
+                        <div className="grid grid-cols-1 gap-6">
                           {/* Batting Card */}
-                          <div className="space-y-4">
-                            <div className="text-[10px] font-black uppercase tracking-[0.2em] text-white/40 mb-2">
-                              Batting Summary
+                          <div className="space-y-2">
+                            <div className="text-xs font-semibold text-text-secondary">
+                              Batting
                             </div>
-                            <div className="overflow-x-auto">
-                              <table className="w-full text-left">
+                            <div className="overflow-x-auto no-scrollbar rounded-lg border border-border-main bg-bg-main/40">
+                              <table className="w-full min-w-[420px] text-left">
                                 <thead>
-                                  <tr className="text-[9px] font-black uppercase tracking-widest text-text-dim border-b border-white/5">
-                                    <th className="py-2 sm:py-4 px-1 sm:px-2">
-                                      Batsman
-                                    </th>
-                                    <th className="py-2 sm:py-4 px-1 sm:px-2 text-right">
-                                      R
-                                    </th>
-                                    <th className="py-2 sm:py-4 px-1 sm:px-2 text-right">
-                                      B
-                                    </th>
-                                    <th className="py-2 sm:py-4 px-1 sm:px-2 text-right">
-                                      4s
-                                    </th>
-                                    <th className="py-2 sm:py-4 px-1 sm:px-2 text-right">
-                                      6s
-                                    </th>
-                                    <th className="py-2 sm:py-4 px-1 sm:px-2 text-right">
-                                      SR
-                                    </th>
+                                  <tr className="text-xs font-semibold text-text-secondary border-b border-border-main">
+                                    <th className="py-2.5 px-3">Batter</th>
+                                    <th className="py-2.5 px-2 text-right">R</th>
+                                    <th className="py-2.5 px-2 text-right">B</th>
+                                    <th className="py-2.5 px-2 text-right">4s</th>
+                                    <th className="py-2.5 px-2 text-right">6s</th>
+                                    <th className="py-2.5 px-3 text-right">SR</th>
                                   </tr>
                                 </thead>
-                                <tbody className="divide-y divide-white/5">
+                                <tbody className="divide-y divide-border-main">
                                   {batsmen.map((b, idx) => (
-                                    <tr
-                                      key={idx}
-                                      className="text-xs group hover:bg-white/[0.02] transition-colors"
-                                    >
-                                      <td className="py-3 sm:py-5 px-1 sm:px-2">
-                                        <div className="font-black italic uppercase text-white tracking-tight text-xs sm:text-sm">
+                                    <tr key={idx} className="text-sm hover:bg-bg-elevated/40 transition-colors">
+                                      <td className="py-2.5 px-3">
+                                        <div className="font-semibold text-text-primary">
                                           {b.name}
                                         </div>
-                                        <div className="text-[8px] font-bold text-text-dim uppercase mt-1 tracking-widest opacity-60">
-                                          {b.out ? b.dismissal : "Not Out"}
+                                        <div className="text-xs text-text-secondary mt-0.5">
+                                          {b.out ? b.dismissal : "Not out"}
                                         </div>
                                       </td>
-                                      <td className="py-3 sm:py-5 px-1 sm:px-2 text-right font-black italic text-xs sm:text-sm">
+                                      <td className="py-2.5 px-2 text-right font-bold text-text-primary tabular-nums">
                                         {b.runs}
                                       </td>
-                                      <td className="py-3 sm:py-5 px-1 sm:px-2 text-right text-text-dim font-mono">
+                                      <td className="py-2.5 px-2 text-right text-text-secondary tabular-nums">
                                         {b.balls}
                                       </td>
-                                      <td className="py-3 sm:py-5 px-1 sm:px-2 text-right text-text-dim font-mono">
+                                      <td className="py-2.5 px-2 text-right text-text-secondary tabular-nums">
                                         {b.fours}
                                       </td>
-                                      <td className="py-3 sm:py-5 px-1 sm:px-2 text-right text-text-dim font-mono">
+                                      <td className="py-2.5 px-2 text-right text-text-secondary tabular-nums">
                                         {b.sixes}
                                       </td>
-                                      <td className="py-3 sm:py-5 px-1 sm:px-2 text-right text-brand font-black italic">
+                                      <td className="py-2.5 px-3 text-right text-brand font-semibold tabular-nums">
                                         {b.balls > 0
-                                          ? ((b.runs / b.balls) * 100).toFixed(
-                                              1,
-                                            )
+                                          ? ((b.runs / b.balls) * 100).toFixed(1)
                                           : "0.0"}
                                       </td>
                                     </tr>
                                   ))}
-                                  <tr className="text-[10px] font-black bg-white/5 rounded-xl">
-                                    <td className="py-3 sm:py-4 px-2 sm:px-4 uppercase italic text-text-dim">
+                                  <tr className="text-xs font-semibold bg-bg-elevated/40">
+                                    <td className="py-2.5 px-3 text-text-secondary">
                                       Extras
                                     </td>
-                                    <td
-                                      colSpan={5}
-                                      className="py-3 sm:py-4 px-2 sm:px-4 text-right italic font-mono text-white"
-                                    >
+                                    <td colSpan={5} className="py-2.5 px-3 text-right text-text-primary tabular-nums">
                                       {extras}{" "}
-                                      <span className="text-[8px] font-bold opacity-30 ml-1 sm:ml-2">
+                                      <span className="text-text-secondary font-normal ml-1">
                                         (WD, NB, B, LB)
                                       </span>
                                     </td>
@@ -4662,64 +5023,45 @@ function MatchDetailsModal({
                           </div>
 
                           {/* Bowling Card */}
-                          <div className="space-y-4">
-                            <div className="text-[10px] font-black uppercase tracking-[0.2em] text-blue-400/40 mb-2">
-                              Bowling Analysis
+                          <div className="space-y-2">
+                            <div className="text-xs font-semibold text-blue-400">
+                              Bowling
                             </div>
-                            <div className="overflow-x-auto">
-                              <table className="w-full text-left">
+                            <div className="overflow-x-auto no-scrollbar rounded-lg border border-border-main bg-bg-main/40">
+                              <table className="w-full min-w-[400px] text-left">
                                 <thead>
-                                  <tr className="text-[9px] font-black uppercase tracking-widest text-text-dim border-b border-white/5">
-                                    <th className="py-2 sm:py-4 px-1 sm:px-2">
-                                      Bowler
-                                    </th>
-                                    <th className="py-2 sm:py-4 px-1 sm:px-2 text-right">
-                                      O
-                                    </th>
-                                    <th className="py-2 sm:py-4 px-1 sm:px-2 text-right">
-                                      M
-                                    </th>
-                                    <th className="py-2 sm:py-4 px-1 sm:px-2 text-right">
-                                      R
-                                    </th>
-                                    <th className="py-2 sm:py-4 px-1 sm:px-2 text-right">
-                                      W
-                                    </th>
-                                    <th className="py-2 sm:py-4 px-1 sm:px-2 text-right">
-                                      Econ
-                                    </th>
+                                  <tr className="text-xs font-semibold text-text-secondary border-b border-border-main">
+                                    <th className="py-2.5 px-3">Bowler</th>
+                                    <th className="py-2.5 px-2 text-right">O</th>
+                                    <th className="py-2.5 px-2 text-right">M</th>
+                                    <th className="py-2.5 px-2 text-right">R</th>
+                                    <th className="py-2.5 px-2 text-right">W</th>
+                                    <th className="py-2.5 px-3 text-right">Econ</th>
                                   </tr>
                                 </thead>
-                                <tbody className="divide-y divide-white/5">
+                                <tbody className="divide-y divide-border-main">
                                   {bowlers.map((b, idx) => {
                                     const overs = `${Math.floor(b.balls / 6)}.${b.balls % 6}`;
                                     return (
-                                      <tr
-                                        key={idx}
-                                        className="text-xs group hover:bg-white/[0.02] transition-colors"
-                                      >
-                                        <td className="py-3 sm:py-5 px-1 sm:px-2">
-                                          <div className="font-black italic uppercase text-white tracking-tight text-xs sm:text-sm">
-                                            {b.name}
-                                          </div>
+                                      <tr key={idx} className="text-sm hover:bg-bg-elevated/40 transition-colors">
+                                        <td className="py-2.5 px-3 font-semibold text-text-primary">
+                                          {b.name}
                                         </td>
-                                        <td className="py-3 sm:py-5 px-1 sm:px-2 text-right text-text-dim font-mono">
+                                        <td className="py-2.5 px-2 text-right text-text-secondary tabular-nums">
                                           {overs}
                                         </td>
-                                        <td className="py-3 sm:py-5 px-1 sm:px-2 text-right text-text-dim font-mono">
+                                        <td className="py-2.5 px-2 text-right text-text-secondary tabular-nums">
                                           {Math.floor(b.dots / 6)}
                                         </td>
-                                        <td className="py-3 sm:py-5 px-1 sm:px-2 text-right font-black italic text-xs sm:text-sm">
+                                        <td className="py-2.5 px-2 text-right font-medium text-text-primary tabular-nums">
                                           {b.runs}
                                         </td>
-                                        <td className="py-3 sm:py-5 px-1 sm:px-2 text-right font-black text-brand italic text-base sm:text-lg">
+                                        <td className="py-2.5 px-2 text-right font-bold text-brand tabular-nums">
                                           {b.wickets}
                                         </td>
-                                        <td className="py-3 sm:py-5 px-1 sm:px-2 text-right text-text-dim font-black italic">
+                                        <td className="py-2.5 px-3 text-right text-text-secondary tabular-nums">
                                           {b.balls > 0
-                                            ? ((b.runs / b.balls) * 6).toFixed(
-                                                2,
-                                              )
+                                            ? ((b.runs / b.balls) * 6).toFixed(2)
                                             : "0.00"}
                                         </td>
                                       </tr>
@@ -4737,84 +5079,78 @@ function MatchDetailsModal({
               )}
 
               {activeTab === "stats" && (
-                <div className="space-y-12">
-                  <MatchAnalyticsChart balls={balls} match={match} />
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 sm:gap-12">
+                <div className="space-y-8">
+                  <Suspense fallback={<Loading label="Loading chart..." />}>
+                    <MatchAnalyticsChart balls={balls} match={match} />
+                  </Suspense>
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                     {[
                       { name: match.teamAName, stats: getMatchStats().teamA },
                       { name: match.teamBName, stats: getMatchStats().teamB },
                     ].map((t, idx) => (
-                      <div key={idx} className="space-y-6">
-                        <h3 className="text-xl sm:text-2xl font-black uppercase italic text-white border-b border-white/5 pb-2">
+                      <div key={idx} className="space-y-4">
+                        <h3 className="text-lg font-bold text-text-primary border-b border-border-main pb-2">
                           {t.name}
                         </h3>
-                        <div className="grid grid-cols-2 gap-4">
-                          <div className="bg-white/5 p-4 rounded-3xl border border-white/5 text-center">
-                            <div className="text-xl sm:text-2xl font-black text-brand italic">
+                        <div className="grid grid-cols-2 gap-3">
+                          <div className="bg-bg-main p-4 rounded-xl border border-border-main text-center">
+                            <div className="text-xl sm:text-2xl font-bold text-brand tabular-nums">
                               {t.stats.dots}
                             </div>
-                            <div className="text-[10px] font-bold uppercase tracking-widest text-text-dim">
-                              Dot Balls
+                            <div className="text-xs font-medium text-text-secondary mt-0.5">
+                              Dot balls
                             </div>
                           </div>
-                          <div className="bg-white/5 p-4 rounded-3xl border border-white/5 text-center">
-                            <div className="text-xl sm:text-2xl font-black text-white italic">
+                          <div className="bg-bg-main p-4 rounded-xl border border-border-main text-center">
+                            <div className="text-xl sm:text-2xl font-bold text-text-primary tabular-nums">
                               {t.stats.fours}
                             </div>
-                            <div className="text-[10px] font-bold uppercase tracking-widest text-text-dim">
+                            <div className="text-xs font-medium text-text-secondary mt-0.5">
                               Fours (4s)
                             </div>
                           </div>
-                          <div className="bg-white/5 p-4 rounded-3xl border border-white/5 text-center">
-                            <div className="text-xl sm:text-2xl font-black text-white italic">
+                          <div className="bg-bg-main p-4 rounded-xl border border-border-main text-center">
+                            <div className="text-xl sm:text-2xl font-bold text-text-primary tabular-nums">
                               {t.stats.sixes}
                             </div>
-                            <div className="text-[10px] font-bold uppercase tracking-widest text-text-dim">
+                            <div className="text-xs font-medium text-text-secondary mt-0.5">
                               Sixes (6s)
                             </div>
                           </div>
-                          <div className="bg-white/5 p-4 rounded-3xl border border-white/5 text-center">
-                            <div className="text-xl sm:text-2xl font-black text-brand italic">
+                          <div className="bg-bg-main p-4 rounded-xl border border-border-main text-center">
+                            <div className="text-xl sm:text-2xl font-bold text-brand tabular-nums">
                               {t.stats.totalExtras}
                             </div>
-                            <div className="text-[10px] font-bold uppercase tracking-widest text-text-dim">
-                              Extra Runs
+                            <div className="text-xs font-medium text-text-secondary mt-0.5">
+                              Extra runs
                             </div>
                           </div>
                         </div>
-                        <div className="bg-white/5 p-6 rounded-3xl border border-white/5 space-y-3">
-                          <div className="text-[9px] font-black uppercase tracking-widest text-text-dim border-b border-white/5 pb-2">
-                            Extras Breakdown
+                        <div className="bg-bg-main p-4 rounded-xl border border-border-main space-y-2.5">
+                          <div className="text-xs font-semibold text-text-secondary border-b border-border-main pb-2">
+                            Extras breakdown
                           </div>
-                          <div className="flex justify-between text-xs">
-                            <span className="text-text-dim uppercase font-bold tracking-widest">
-                              Wide (WD)
-                            </span>
-                            <span className="font-black italic text-white">
+                          <div className="flex justify-between text-sm">
+                            <span className="text-text-secondary">Wide (WD)</span>
+                            <span className="font-semibold text-text-primary tabular-nums">
                               {t.stats.extras.wd}
                             </span>
                           </div>
-                          <div className="flex justify-between text-xs">
-                            <span className="text-text-dim uppercase font-bold tracking-widest">
-                              No Ball (NB)
-                            </span>
-                            <span className="font-black italic text-white">
+                          <div className="flex justify-between text-sm">
+                            <span className="text-text-secondary">No ball (NB)</span>
+                            <span className="font-semibold text-text-primary tabular-nums">
                               {t.stats.extras.nb}
                             </span>
                           </div>
-                          <div className="flex justify-between text-xs">
-                            <span className="text-text-dim uppercase font-bold tracking-widest">
-                              Bye (B)
-                            </span>
-                            <span className="font-black italic text-white">
+                          <div className="flex justify-between text-sm">
+                            <span className="text-text-secondary">Bye (B)</span>
+                            <span className="font-semibold text-text-primary tabular-nums">
                               {t.stats.extras.b}
                             </span>
                           </div>
-                          <div className="flex justify-between text-xs">
-                            <span className="text-text-dim uppercase font-bold tracking-widest">
-                              Leg Bye (LB)
-                            </span>
-                            <span className="font-black italic text-white">
+                          <div className="flex justify-between text-sm">
+                            <span className="text-text-secondary">Leg bye (LB)</span>
+                            <span className="font-semibold text-text-primary tabular-nums">
                               {t.stats.extras.lb}
                             </span>
                           </div>
@@ -4826,202 +5162,172 @@ function MatchDetailsModal({
               )}
 
               {activeTab === "players" && (
-                <div className="space-y-8 max-h-[60vh] overflow-y-auto pr-4 custom-scrollbar">
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    {getMatchPlayerStats().map((p: any, idx: number) => (
-                      <motion.div
-                        key={idx}
-                        initial={{ opacity: 0, x: -20 }}
-                        animate={{ opacity: 1, x: 0 }}
-                        transition={{ delay: idx * 0.05 }}
-                        className="bg-white/5 border border-white/5 rounded-[2rem] p-6 flex items-center gap-6"
-                      >
-                        <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 overflow-hidden shrink-0 flex items-center justify-center">
-                          {p.photoUrl ? (
-                            <img
-                              src={p.photoUrl}
-                              alt={p.name}
-                              className="w-full h-full object-cover"
-                              referrerPolicy="no-referrer"
-                            />
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {getMatchPlayerStats().map((p: any, idx: number) => (
+                    <div
+                      key={idx}
+                      className="bg-bg-main border border-border-main rounded-xl p-4 flex items-center gap-3.5"
+                    >
+                      <div className="w-12 h-12 rounded-xl bg-bg-elevated border border-border-main overflow-hidden shrink-0 flex items-center justify-center">
+                        {p.photoUrl ? (
+                          <img
+                            src={p.photoUrl}
+                            alt={p.name}
+                            className="w-full h-full object-cover"
+                            loading="lazy"
+                            referrerPolicy="no-referrer"
+                          />
+                        ) : (
+                          <User size={22} className="text-text-dim" />
+                        )}
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <h4 className="text-sm font-bold text-text-primary truncate mb-2">
+                          {p.name}
+                        </h4>
+                        <div className="grid grid-cols-2 gap-4">
+                          {p.batting ? (
+                            <div className="space-y-0.5">
+                              <div className="text-xs font-semibold text-brand">
+                                Batting
+                              </div>
+                              <div className="flex items-baseline gap-1 tabular-nums">
+                                <span className="text-base font-bold text-text-primary">
+                                  {p.batting.runs}
+                                </span>
+                                <span className="text-xs text-text-secondary">
+                                  ({p.batting.balls})
+                                </span>
+                              </div>
+                              <div className="text-xs text-text-secondary tabular-nums">
+                                {p.batting.fours}x4 • {p.batting.sixes}x6
+                              </div>
+                            </div>
                           ) : (
-                            <User size={32} className="text-white/10" />
+                            <div className="text-xs text-text-dim">DNB</div>
+                          )}
+                          {p.bowling ? (
+                            <div className="space-y-0.5">
+                              <div className="text-xs font-semibold text-blue-400">
+                                Bowling
+                              </div>
+                              <div className="flex items-baseline gap-1 tabular-nums">
+                                <span className="text-base font-bold text-text-primary">
+                                  {p.bowling.wickets}/{p.bowling.runs}
+                                </span>
+                              </div>
+                              <div className="text-xs text-text-secondary tabular-nums">
+                                {Math.floor(p.bowling.balls / 6)}.{p.bowling.balls % 6} ov •{" "}
+                                {p.bowling.balls > 0
+                                  ? ((p.bowling.runs / p.bowling.balls) * 6).toFixed(1)
+                                  : "0.0"}{" "}
+                                eco
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="text-xs text-text-dim">DNB</div>
                           )}
                         </div>
-                        <div className="flex-1 min-w-0">
-                          <h4 className="text-lg font-black uppercase italic text-white truncate mb-4">
-                            {p.name}
-                          </h4>
-                          <div className="grid grid-cols-2 gap-x-8 gap-y-4">
-                            {p.batting ? (
-                              <div className="space-y-1">
-                                <div className="text-[10px] font-black uppercase tracking-widest text-brand">
-                                  Batting
-                                </div>
-                                <div className="flex items-baseline gap-1">
-                                  <span className="text-lg sm:text-xl font-black italic text-white">
-                                    {p.batting.runs}
-                                  </span>
-                                  <span className="text-[10px] font-mono text-text-dim">
-                                    ({p.batting.balls})
-                                  </span>
-                                </div>
-                                <div className="text-[9px] font-bold text-text-dim uppercase tracking-tighter">
-                                  {p.batting.fours}x4s • {p.batting.sixes}x6s
-                                </div>
-                              </div>
-                            ) : (
-                              <div className="space-y-1 opacity-20">
-                                <div className="text-[10px] font-black uppercase tracking-widest text-text-dim">
-                                  DNB
-                                </div>
-                              </div>
-                            )}
-                            {p.bowling ? (
-                              <div className="space-y-1">
-                                <div className="text-[10px] font-black uppercase tracking-widest text-blue-400">
-                                  Bowling
-                                </div>
-                                <div className="flex items-baseline gap-1">
-                                  <span className="text-lg sm:text-xl font-black italic text-white">
-                                    {p.bowling.wickets}
-                                  </span>
-                                  <span className="text-xs font-black italic text-text-dim">
-                                    / {p.bowling.runs}
-                                  </span>
-                                </div>
-                                <div className="text-[9px] font-bold text-text-dim uppercase tracking-tighter">
-                                  {Math.floor(p.bowling.balls / 6)}.
-                                  {p.bowling.balls % 6} Overs •{" "}
-                                  {(
-                                    (p.bowling.runs / p.bowling.balls) *
-                                    6
-                                  ).toFixed(1)}{" "}
-                                  Eco
-                                </div>
-                              </div>
-                            ) : (
-                              <div className="space-y-1 opacity-20">
-                                <div className="text-[10px] font-black uppercase tracking-widest text-text-dim">
-                                  DNB
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      </motion.div>
-                    ))}
-                  </div>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               )}
 
               {activeTab === "summary" && (
-                <div className="space-y-10">
+                <div className="space-y-8">
                   {match.aiSummary && (
-                    <div className="bg-gradient-to-br from-brand/10 via-transparent to-transparent border border-brand/20 rounded-[2.5rem] p-8 shadow-2xl relative overflow-hidden">
-                      <div className="flex items-center gap-4 mb-6">
-                        <div className="w-12 h-12 bg-brand/20 text-brand rounded-2xl flex items-center justify-center shadow-lg shadow-brand/10">
-                          <Star size={24} />
+                    <div className="bg-brand/5 border border-brand/20 rounded-xl p-5 space-y-3">
+                      <div className="flex items-center gap-3">
+                        <div className="w-10 h-10 bg-brand/15 text-brand rounded-lg flex items-center justify-center shrink-0">
+                          <Star size={20} />
                         </div>
                         <div>
-                          <h3 className="text-lg sm:text-xl font-black uppercase tracking-tighter text-white italic">
-                            AI Match Summary
+                          <h3 className="text-base font-bold text-text-primary">
+                            Match summary
                           </h3>
-                          <p className="text-[10px] font-bold uppercase tracking-[0.3em] text-brand/80">
-                            Gemini Generated
+                          <p className="text-xs text-text-secondary">
+                            Generated recap
                           </p>
                         </div>
                       </div>
-                      <div className="prose prose-invert prose-brand max-w-none text-sm md:text-base leading-relaxed opacity-90 marker:text-brand font-medium">
+                      <div className="prose prose-invert max-w-none text-sm leading-relaxed text-text-secondary">
                         <Markdown>{match.aiSummary}</Markdown>
                       </div>
                     </div>
                   )}
 
-                  <div className="text-center mb-12">
-                    <Trophy
-                      size={48}
-                      className="mx-auto text-brand mb-4 animate-bounce"
-                    />
-                    <h3 className="text-2xl sm:text-3xl font-black uppercase italic text-white">
-                      Impact Performers
+                  <div className="text-center space-y-1">
+                    <Trophy size={32} className="mx-auto text-brand mb-2" />
+                    <h3 className="text-xl font-bold text-text-primary">
+                      Top performers
                     </h3>
-                    <p className="text-[10px] font-bold uppercase tracking-[0.4em] text-text-dim">
-                      Match-winning contributions
+                    <p className="text-xs text-text-secondary">
+                      Key contributions from this match
                     </p>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
                     {getMatchSummary().map((p, idx) => (
-                      <motion.div
+                      <div
                         key={idx}
-                        initial={{ opacity: 0, y: 20 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        transition={{ delay: idx * 0.1 }}
-                        className="bg-white/5 border border-white/10 rounded-[2rem] p-8 text-center space-y-4 hover:border-brand/40 transition-all hover:translate-y-[-5px]"
+                        className="bg-bg-main border border-border-main rounded-xl p-5 text-center space-y-3"
                       >
                         <div
-                          className={`w-16 h-16 mx-auto rounded-2xl flex items-center justify-center font-black italic text-2xl ${p.type === "batting" ? "bg-brand text-black shadow-lg shadow-brand/20" : "bg-blue-500 text-white shadow-lg shadow-blue-500/20"}`}
+                          className={`w-12 h-12 mx-auto rounded-xl flex items-center justify-center font-bold text-xs ${
+                            p.type === "batting"
+                              ? "bg-brand text-black"
+                              : "bg-blue-500 text-white"
+                          }`}
                         >
                           {p.type === "batting" ? "BAT" : "BWL"}
                         </div>
                         <div>
-                          <div className="font-black uppercase italic text-lg text-white mb-1">
+                          <div className="font-bold text-base text-text-primary truncate">
                             {p.name}
                           </div>
-                          <div className="text-[9px] font-bold uppercase tracking-widest text-text-dim">
+                          <div className="text-xs text-text-secondary">
                             {p.type === "batting" ? "Batter" : "Bowler"}
                           </div>
                         </div>
-                        <div className="pt-4 border-t border-white/5 space-y-2">
+                        <div className="pt-3 border-t border-border-main space-y-1">
                           {p.type === "batting" ? (
                             <>
-                              <div className="text-2xl sm:text-3xl font-black italic text-brand">
+                              <div className="text-2xl font-bold text-brand tabular-nums">
                                 {p.runs}
                               </div>
-                              <div className="text-[10px] font-mono text-text-dim">
-                                {p.balls} Balls • {p.fours}x4s • {p.sixes}x6s
+                              <div className="text-xs text-text-secondary tabular-nums">
+                                {pluralize(p.balls, "ball")} • {p.fours}x4 • {p.sixes}x6
                               </div>
                             </>
                           ) : (
                             <>
-                              <div className="text-2xl sm:text-3xl font-black italic text-blue-400">
-                                {p.wickets}
-                                <span className="text-sm opacity-50 mx-1">
-                                  W
-                                </span>
-                                {p.runs}
-                                <span className="text-sm opacity-50 ml-1">
-                                  R
-                                </span>
+                              <div className="text-2xl font-bold text-blue-400 tabular-nums">
+                                {p.wickets}/{p.runs}
                               </div>
-                              <div className="text-[10px] font-mono text-text-dim">
-                                {Math.floor(p.balls / 6)}.{p.balls % 6} Overs •{" "}
-                                {p.dots} Dots
+                              <div className="text-xs text-text-secondary tabular-nums">
+                                {Math.floor(p.balls / 6)}.{p.balls % 6} ov • {p.dots} dots
                               </div>
                             </>
                           )}
                         </div>
-                      </motion.div>
+                      </div>
                     ))}
                   </div>
 
                   {balls.length > 0 && (
-                    <div className="mt-16 space-y-12">
-                      <div className="text-center">
-                        <Activity
-                          size={48}
-                          className="mx-auto text-blue-400 mb-4"
-                        />
-                        <h3 className="text-2xl sm:text-3xl font-black uppercase italic text-white">
-                          Data Visualizations
+                    <div className="space-y-5">
+                      <div className="text-center space-y-1">
+                        <Activity size={28} className="mx-auto text-blue-400 mb-1" />
+                        <h3 className="text-lg font-bold text-text-primary">
+                          Visualizations
                         </h3>
-                        <p className="text-[10px] font-bold uppercase tracking-[0.4em] text-text-dim">
-                          Wagon Wheel & Run Rate
+                        <p className="text-xs text-text-secondary">
+                          Wagon wheel and cumulative run rate
                         </p>
                       </div>
 
-                      <div className="grid lg:grid-cols-2 gap-8">
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                         {(() => {
                           const regions: Record<string, number> = {};
                           balls.forEach((b) => {
@@ -5046,67 +5352,24 @@ function MatchDetailsModal({
                           ];
                           if (pieData.length === 0)
                             return (
-                              <div className="bg-bg-secondary border border-white/5 rounded-3xl p-8 flex flex-col items-center justify-center text-center opacity-50 h-[400px]">
-                                <MapPin
-                                  size={48}
-                                  className="mb-4 text-text-dim"
-                                />
-                                <h4 className="text-lg font-bold">
-                                  Wagon Wheel
+                              <div className="bg-bg-main border border-border-main rounded-xl p-6 flex flex-col items-center justify-center text-center h-[320px]">
+                                <MapPin size={32} className="mb-3 text-text-dim" />
+                                <h4 className="text-sm font-semibold text-text-primary">
+                                  Wagon wheel
                                 </h4>
-                                <p className="text-xs">
+                                <p className="text-xs text-text-secondary mt-1">
                                   No region data recorded for this match.
                                 </p>
                               </div>
                             );
                           return (
-                            <div className="bg-bg-secondary border border-white/5 rounded-3xl p-8 shadow-xl h-[400px] flex flex-col relative">
-                              <h4 className="text-center text-sm font-black uppercase tracking-widest text-text-dim mb-4 italic">
-                                Wagon Wheel (Runs)
+                            <div className="bg-bg-main border border-border-main rounded-xl p-4 h-[340px] flex flex-col min-w-0">
+                              <h4 className="text-center text-sm font-semibold text-text-secondary mb-3">
+                                Wagon wheel (runs)
                               </h4>
-                              <div className="flex-1 w-full min-h-[300px]">
-                                <ResponsiveContainer width="100%" height="100%">
-                                  <PieChart>
-                                    <Pie
-                                      data={pieData}
-                                      cx="50%"
-                                      cy="50%"
-                                      outerRadius={120}
-                                      innerRadius={60}
-                                      dataKey="value"
-                                      nameKey="name"
-                                      stroke="#1A1A1A"
-                                      strokeWidth={2}
-                                      isAnimationActive={false}
-                                      label={({ name, value }) =>
-                                        `${name} (${value})`
-                                      }
-                                      labelLine={false}
-                                    >
-                                      {pieData.map((entry, index) => (
-                                        <Cell
-                                          key={`cell-${index}`}
-                                          fill={COLORS[index % COLORS.length]}
-                                          className="wagon-wheel-segment"
-                                        />
-                                      ))}
-                                    </Pie>
-                                    <RechartsTooltip
-                                      contentStyle={{
-                                        backgroundColor: "#1A1A1A",
-                                        borderColor: "#333",
-                                        borderRadius: "1rem",
-                                        border:
-                                          "1px solid rgba(255,255,255,0.1)",
-                                      }}
-                                      itemStyle={{
-                                        color: "#E2FF00",
-                                        fontWeight: "bold",
-                                      }}
-                                    />
-                                  </PieChart>
-                                </ResponsiveContainer>
-                              </div>
+                              <Suspense fallback={<Loading label="Loading chart..." />}>
+                                <WagonWheelChart pieData={pieData} colors={COLORS} />
+                              </Suspense>
                             </div>
                           );
                         })()}
@@ -5136,67 +5399,17 @@ function MatchDetailsModal({
                           );
 
                           return (
-                            <div className="bg-bg-secondary border border-white/5 rounded-3xl p-8 shadow-xl h-[400px] flex flex-col relative">
-                              <h4 className="text-center text-sm font-black uppercase tracking-widest text-text-dim mb-4 italic">
-                                Worm Chart (Cumulative Runs)
+                            <div className="bg-bg-main border border-border-main rounded-xl p-4 h-[340px] flex flex-col min-w-0">
+                              <h4 className="text-center text-sm font-semibold text-text-secondary mb-3">
+                                Worm chart (cumulative runs)
                               </h4>
-                              <div className="flex-1 w-full min-h-[300px]">
-                                <ResponsiveContainer width="100%" height="100%">
-                                  <LineChart
-                                    data={chartData}
-                                    margin={{
-                                      top: 10,
-                                      right: 10,
-                                      left: -20,
-                                      bottom: 0,
-                                    }}
-                                  >
-                                    <CartesianGrid
-                                      strokeDasharray="3 3"
-                                      stroke="rgba(255,255,255,0.05)"
-                                    />
-                                    <XAxis
-                                      dataKey="over"
-                                      stroke="rgba(255,255,255,0.3)"
-                                      tick={{
-                                        fill: "rgba(255,255,255,0.5)",
-                                        fontSize: 10,
-                                      }}
-                                    />
-                                    <YAxis
-                                      stroke="rgba(255,255,255,0.3)"
-                                      tick={{
-                                        fill: "rgba(255,255,255,0.5)",
-                                        fontSize: 10,
-                                      }}
-                                    />
-                                    <RechartsTooltip
-                                      contentStyle={{
-                                        backgroundColor: "#1A1A1A",
-                                        borderRadius: "1rem",
-                                        border:
-                                          "1px solid rgba(255,255,255,0.1)",
-                                      }}
-                                    />
-                                    <Line
-                                      type="monotone"
-                                      dataKey="teamA"
-                                      name={match.teamAName || "Team A"}
-                                      stroke="#E2FF00"
-                                      strokeWidth={3}
-                                      dot={false}
-                                    />
-                                    <Line
-                                      type="monotone"
-                                      dataKey="teamB"
-                                      name={match.teamBName || "Team B"}
-                                      stroke="#3b82f6"
-                                      strokeWidth={3}
-                                      dot={false}
-                                    />
-                                  </LineChart>
-                                </ResponsiveContainer>
-                              </div>
+                              <Suspense fallback={<Loading label="Loading chart..." />}>
+                                <WormChart
+                                  chartData={chartData}
+                                  teamAName={match.teamAName || "Team A"}
+                                  teamBName={match.teamBName || "Team B"}
+                                />
+                              </Suspense>
                             </div>
                           );
                         })()}
@@ -5207,14 +5420,13 @@ function MatchDetailsModal({
               )}
 
               {activeTab === "timeline" && (
-                <div className="space-y-10">
+                <div className="space-y-6">
                   {balls.length > 0 ? (
-                    <div className="space-y-12 max-h-[600px] overflow-y-auto pr-4 custom-scrollbar">
+                    <div className="space-y-8">
                       {[1, 2].reverse().map((inn) => {
                         const innBalls = balls.filter((b) => b.innings === inn);
                         if (innBalls.length === 0) return null;
 
-                        // Group balls by over
                         const overs: any[] = [];
                         innBalls.forEach((ball, idx) => {
                           const overNum =
@@ -5226,37 +5438,37 @@ function MatchDetailsModal({
                         });
 
                         return (
-                          <div key={inn} className="space-y-6">
-                            <div className="sticky top-0 z-10 bg-bg-secondary/80 backdrop-blur-md py-2 border-b border-brand/20">
-                              <div className="text-[11px] font-black uppercase tracking-[0.4em] text-brand italic">
-                                Innings {inn} Timeline
+                          <div key={inn} className="space-y-3">
+                            <div className="sticky top-0 z-10 bg-bg-secondary/95 backdrop-blur-sm py-2 border-b border-brand/25">
+                              <div className="text-xs font-semibold text-brand">
+                                Innings {inn} timeline
                               </div>
                             </div>
-                            <div className="space-y-4">
+                            <div className="space-y-3">
                               {overs
                                 .slice()
                                 .reverse()
                                 .map((overBalls, overIdx) => (
                                   <div
                                     key={overIdx}
-                                    className="bg-white/5 border border-white/5 rounded-3xl p-6 hover:bg-white/10 transition-all"
+                                    className="bg-bg-main border border-border-main rounded-xl p-4"
                                   >
-                                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
-                                      <div className="flex items-center gap-4">
-                                        <div className="w-14 h-14 bg-brand text-black rounded-full flex flex-col items-center justify-center font-black italic shadow-lg shadow-brand/20">
-                                          <span className="text-[10px] opacity-40 leading-none mb-0.5">
-                                            OVER
+                                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                                      <div className="flex items-center gap-3 shrink-0">
+                                        <div className="w-12 h-12 bg-brand text-black rounded-xl flex flex-col items-center justify-center font-bold tabular-nums">
+                                          <span className="text-xs opacity-75 leading-none">
+                                            Ov
                                           </span>
-                                          <span className="text-xl leading-none">
+                                          <span className="text-base leading-tight">
                                             {overs.length - 1 - overIdx}
                                           </span>
                                         </div>
                                         <div>
-                                          <p className="text-xs font-black uppercase italic text-white tracking-tight">
+                                          <p className="text-sm font-semibold text-text-primary">
                                             {overBalls[overBalls.length - 1]
                                               ?.bowlerName || "Bowler"}
                                           </p>
-                                          <p className="text-[9px] font-bold text-text-dim uppercase tracking-widest mt-1">
+                                          <p className="text-xs text-text-secondary tabular-nums">
                                             Conceded:{" "}
                                             {overBalls.reduce(
                                               (acc: any, b: any) =>
@@ -5265,29 +5477,27 @@ function MatchDetailsModal({
                                                 (b.extra || 0),
                                               0,
                                             )}{" "}
-                                            Runs
+                                            runs
                                           </p>
                                         </div>
                                       </div>
-                                      <div className="flex gap-2.5 overflow-x-auto pb-2 no-scrollbar">
+                                      <div className="flex gap-2 overflow-x-auto pb-1 no-scrollbar">
                                         {overBalls.map(
                                           (ball: any, bIdx: number) => (
                                             <div
                                               key={bIdx}
-                                              className="flex flex-col items-center gap-2 shrink-0"
+                                              className="flex flex-col items-center gap-1 shrink-0"
                                             >
                                               <div
-                                                className={`w-10 h-10 rounded-full flex items-center justify-center text-xs font-black italic transition-all shadow-md
-                                            ${
-                                              ball.isWicket
-                                                ? "bg-red-500 text-white animate-pulse"
-                                                : ball.runs >= 4
-                                                  ? "bg-brand text-black scale-110 border-2 border-brand shadow-lg shadow-brand/20"
-                                                  : ball.extraType
-                                                    ? "bg-blue-500 text-white border border-blue-400"
-                                                    : "bg-white/10 text-white/70"
-                                            }
-                                          `}
+                                                className={`w-10 h-10 rounded-full flex items-center justify-center text-xs font-bold tabular-nums ${
+                                                  ball.isWicket
+                                                    ? "bg-red-500 text-white"
+                                                    : ball.runs >= 4
+                                                      ? "bg-brand text-black"
+                                                      : ball.extraType
+                                                        ? "bg-blue-500 text-white"
+                                                        : "bg-bg-elevated text-text-primary border border-border-strong"
+                                                }`}
                                                 title={`${ball.strikerName} faced ${ball.bowlerName}${ball.extraType ? ` (${ball.extraType})` : ""}`}
                                               >
                                                 {ball.isWicket
@@ -5296,14 +5506,10 @@ function MatchDetailsModal({
                                                     ? ball.extraType.toUpperCase()
                                                     : ball.runs || 0}
                                               </div>
-                                              <div className="text-[7px] font-black uppercase tracking-tighter text-text-dim text-center leading-none">
-                                                {
-                                                  ball.strikerName?.split(
-                                                    " ",
-                                                  )[0]
-                                                }
+                                              <div className="text-xs text-text-secondary text-center leading-tight max-w-[56px] truncate">
+                                                {ball.strikerName?.split(" ")[0]}
                                               </div>
-                                              <span className="text-[8px] font-mono font-bold text-brand animate-pulse">
+                                              <span className="text-xs font-medium text-brand tabular-nums leading-none">
                                                 .{bIdx + 1}
                                               </span>
                                             </div>
@@ -5319,13 +5525,10 @@ function MatchDetailsModal({
                       })}
                     </div>
                   ) : (
-                    <div className="p-8 sm:p-12 md:p-16 text-center bg-white/5 border border-dashed border-white/10 rounded-[3rem]">
-                      <BarChart2
-                        size={48}
-                        className="mx-auto text-text-dim/20 mb-4"
-                      />
-                      <p className="text-xs font-black uppercase tracking-widest text-text-dim italic">
-                        Awaiting the first delivery...
+                    <div className="p-10 text-center bg-bg-main border border-dashed border-border-strong rounded-xl">
+                      <BarChart2 size={36} className="mx-auto text-text-dim mb-3" />
+                      <p className="text-sm font-medium text-text-secondary">
+                        Awaiting the first delivery
                       </p>
                     </div>
                   )}
@@ -5407,209 +5610,203 @@ function MatchSetupModal({
 
   return (
     <div
-      className="fixed inset-0 z-[100] flex items-start justify-center p-4 bg-black/95 backdrop-blur-3xl overflow-y-auto"
+      className="fixed inset-0 z-[100] flex items-center justify-center p-2.5 sm:p-4 bg-black/85 backdrop-blur-sm"
       onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Start match setup"
     >
-      <button
-        onClick={onClose}
-        className="fixed top-6 right-6 z-[110] p-4 bg-black/50 hover:bg-brand hover:text-black border border-white/10 hover:border-brand rounded-full text-white backdrop-blur-md transition-all shadow-2xl opacity-70 hover:opacity-100"
-      >
-        <X size={24} />
-      </button>
-
       <motion.div
-        initial={{ opacity: 0, scale: 0.9, y: 50 }}
+        initial={{ opacity: 0, scale: 0.96, y: 12 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
+        transition={{ duration: 0.15 }}
         onClick={(e) => e.stopPropagation()}
-        className="bg-bg-secondary border border-white/10 rounded-[4rem] p-8 md:p-16 w-full max-w-4xl shadow-[0_50px_100px_-20px_rgba(0,0,0,0.8)] relative my-8 mt-24 md:mt-16"
+        className="bg-bg-secondary border border-border-strong rounded-xl w-full max-w-2xl max-h-[92dvh] flex flex-col overflow-hidden shadow-2xl relative"
       >
-        <div className="absolute top-0 left-1/2 -translate-x-1/2 w-64 h-1 bg-gradient-to-r from-transparent via-brand to-transparent" />
-
-        <div className="text-center mb-16 space-y-4">
-          <div className="inline-block px-5 py-2 bg-brand/10 border border-brand/20 rounded-full text-[9px] font-black uppercase tracking-[0.6em] text-brand italic">
-            Battle Authorization
+        <div className="shrink-0 flex items-start justify-between gap-3 px-5 py-4 border-b border-border-main">
+          <div>
+            <h2 className="text-lg sm:text-xl font-bold text-text-primary">
+              Start match
+            </h2>
+            <p className="text-xs text-text-secondary mt-0.5">
+              Choose batting order and opening players
+            </p>
           </div>
-          <h2 className="text-3xl sm:text-5xl md:text-6xl font-black uppercase tracking-tighter text-white italic leading-none">
-            Match Initialization
-          </h2>
-          <p className="text-[10px] font-bold uppercase tracking-[0.3em] text-text-dim max-w-sm mx-auto leading-relaxed opacity-60 italic">
-            Define the opening sequence for the upcoming innings
-          </p>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close match setup"
+            className="min-w-[44px] min-h-[44px] -mr-2 -mt-1 flex items-center justify-center hover:bg-bg-elevated rounded-lg text-text-secondary hover:text-text-primary transition-colors shrink-0"
+          >
+            <X size={20} />
+          </button>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 md:gap-16">
-          {/* Section 1: Team Selection */}
-          <div className="space-y-12">
-            <div className="space-y-6">
-              <label className="text-[10px] font-black uppercase tracking-[0.2em] text-text-dim flex items-center gap-3">
-                <div className="w-1.5 h-1.5 bg-brand rounded-full animate-ping" />
-                Toss Winner / Batting First
-              </label>
-              <div className="grid grid-cols-2 gap-4">
-                {[
-                  { id: "teamA", name: match.teamAName },
-                  { id: "teamB", name: match.teamBName },
-                ].map((team) => (
-                  <button
-                    key={team.id}
-                    onClick={() => {
-                      setBattingFirst(team.id as any);
-                      setStriker("");
-                      setNonStriker("");
-                      setBowler("");
-                      setError(null);
-                    }}
-                    className={`group relative p-8 rounded-[2.5rem] border-2 transition-all text-center overflow-hidden ${battingFirst === team.id ? "border-brand bg-brand shadow-2xl shadow-brand/20" : "border-white/5 bg-white/[0.02] hover:border-white/20"}`}
+        <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-6">
+          <div className="space-y-2.5">
+            <label className="text-xs font-semibold text-text-secondary block">
+              Batting first
+            </label>
+            <div className="grid grid-cols-2 gap-3">
+              {[
+                { id: "teamA", name: match.teamAName },
+                { id: "teamB", name: match.teamBName },
+              ].map((team) => (
+                <button
+                  key={team.id}
+                  type="button"
+                  onClick={() => {
+                    setBattingFirst(team.id as any);
+                    setStriker("");
+                    setNonStriker("");
+                    setBowler("");
+                    setError(null);
+                  }}
+                  className={`min-h-[60px] p-3.5 rounded-xl border text-center transition-colors ${
+                    battingFirst === team.id
+                      ? "border-brand bg-brand text-black"
+                      : "border-border-strong bg-bg-elevated text-text-primary hover:border-text-dim"
+                  }`}
+                >
+                  <div className="text-sm font-bold truncate">{team.name}</div>
+                  <div
+                    className={`text-xs mt-0.5 ${
+                      battingFirst === team.id ? "text-black/70" : "text-text-secondary"
+                    }`}
                   >
-                    <div
-                      className={`text-sm font-black uppercase italic tracking-wider transition-colors ${battingFirst === team.id ? "text-black" : "text-text-dim"}`}
-                    >
-                      {team.name}
-                    </div>
-                    <div
-                      className={`text-[8px] font-bold uppercase mt-2 tracking-widest transition-opacity ${battingFirst === team.id ? "text-black/60" : "opacity-20"}`}
-                    >
-                      Batting First
-                    </div>
-                    {battingFirst === team.id && (
-                      <motion.div
-                        layoutId="selectionGlow"
-                        className="absolute inset-0 bg-white/20 mix-blend-overlay pointer-events-none"
-                      />
-                    )}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-6">
-              <label className="text-[10px] font-black uppercase tracking-[0.2em] text-text-dim">
-                Opening Batsmen{" "}
-                <span className="opacity-40 italic">({battingTeam?.name})</span>
-              </label>
-              <div className="space-y-4">
-                <div className="relative group">
-                  <select
-                    value={striker}
-                    onChange={(e) => setStriker(e.target.value)}
-                    className="w-full bg-white/[0.05] border border-white/10 rounded-[1.5rem] p-6 text-white font-black italic uppercase text-sm focus:border-brand transition-all outline-none appearance-none cursor-pointer group-hover:bg-white/[0.08]"
-                  >
-                    <option value="" className="bg-bg-secondary text-text-dim">
-                      Select Striker
-                    </option>
-                    {battingTeam?.fullPlayers?.map((p: any) => (
-                      <option
-                        key={p.id}
-                        value={p.id}
-                        className="bg-bg-secondary"
-                      >
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-                  <div className="absolute right-6 top-1/2 -translate-y-1/2 pointer-events-none text-brand/40 group-hover:text-brand transition-colors">
-                    <User size={18} />
+                    Batting first
                   </div>
-                </div>
-
-                <div className="relative group">
-                  <select
-                    value={nonStriker}
-                    onChange={(e) => setNonStriker(e.target.value)}
-                    className="w-full bg-white/[0.05] border border-white/10 rounded-[1.5rem] p-6 text-white font-black italic uppercase text-sm focus:border-brand transition-all outline-none appearance-none cursor-pointer group-hover:bg-white/[0.08]"
-                  >
-                    <option value="" className="bg-bg-secondary text-text-dim">
-                      Select Non-Striker
-                    </option>
-                    {battingTeam?.fullPlayers?.map((p: any) => (
-                      <option
-                        key={p.id}
-                        value={p.id}
-                        className="bg-bg-secondary"
-                      >
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-                  <div className="absolute right-6 top-1/2 -translate-y-1/2 pointer-events-none text-brand/40 group-hover:text-brand transition-colors">
-                    <User size={18} />
-                  </div>
-                </div>
-              </div>
+                </button>
+              ))}
             </div>
           </div>
 
-          {/* Section 2: Bowling Selection */}
-          <div className="space-y-12">
-            <div className="space-y-6">
-              <label className="text-[10px] font-black uppercase tracking-[0.2em] text-text-dim">
-                Strike Bowler{" "}
-                <span className="opacity-40 italic">({bowlingTeam?.name})</span>
-              </label>
-              <div className="relative group">
+          <div className="space-y-3">
+            <label className="text-xs font-semibold text-text-secondary block">
+              Opening batters ({battingTeam?.name || "Batting team"})
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="relative">
                 <select
-                  value={bowler}
-                  onChange={(e) => setBowler(e.target.value)}
-                  className="w-full bg-white/[0.05] border border-white/10 rounded-[1.5rem] p-6 text-white font-black italic uppercase text-sm focus:border-brand transition-all outline-none appearance-none cursor-pointer group-hover:bg-white/[0.08]"
+                  value={striker}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setStriker(value);
+                    if (value && value === nonStriker) setNonStriker("");
+                    setError(null);
+                  }}
+                  aria-label="Select striker"
+                  className="w-full min-h-[44px] bg-bg-elevated border border-border-strong rounded-lg pl-3.5 pr-10 text-sm text-text-primary outline-none focus:border-brand appearance-none cursor-pointer"
                 >
                   <option value="" className="bg-bg-secondary text-text-dim">
-                    Select Opening Bowler
+                    Select striker
                   </option>
-                  {bowlingTeam?.fullPlayers?.map((p: any) => (
-                    <option key={p.id} value={p.id} className="bg-bg-secondary">
-                      {p.name}
-                    </option>
-                  ))}
+                  {battingTeam?.fullPlayers
+                    ?.filter((p: any) => p.id !== nonStriker)
+                    .map((p: any) => (
+                      <option key={p.id} value={p.id} className="bg-bg-secondary text-white">
+                        {p.name}
+                      </option>
+                    ))}
                 </select>
-                <div className="absolute right-6 top-1/2 -translate-y-1/2 pointer-events-none text-brand/40 group-hover:text-brand transition-colors">
-                  <Activity size={18} />
-                </div>
+                <ChevronDown
+                  size={16}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+                />
               </div>
 
-              <div className="p-10 bg-white/[0.02] border border-dashed border-white/10 rounded-[3rem] text-center space-y-4">
-                <div className="w-12 h-12 bg-white/5 rounded-full flex items-center justify-center mx-auto text-text-dim/40 border border-white/5">
-                  <Calendar size={20} />
-                </div>
-                <div className="text-[10px] font-black uppercase tracking-[0.3em] text-text-dim italic leading-loose opacity-40">
-                  Initializing Engine...
-                  <br />
-                  Ready for First Delivery
-                </div>
+              <div className="relative">
+                <select
+                  value={nonStriker}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setNonStriker(value);
+                    if (value && value === striker) setStriker("");
+                    setError(null);
+                  }}
+                  aria-label="Select non-striker"
+                  className="w-full min-h-[44px] bg-bg-elevated border border-border-strong rounded-lg pl-3.5 pr-10 text-sm text-text-primary outline-none focus:border-brand appearance-none cursor-pointer"
+                >
+                  <option value="" className="bg-bg-secondary text-text-dim">
+                    Select non-striker
+                  </option>
+                  {battingTeam?.fullPlayers
+                    ?.filter((p: any) => p.id !== striker)
+                    .map((p: any) => (
+                      <option key={p.id} value={p.id} className="bg-bg-secondary text-white">
+                        {p.name}
+                      </option>
+                    ))}
+                </select>
+                <ChevronDown
+                  size={16}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+                />
               </div>
             </div>
           </div>
+
+          <div className="space-y-2.5">
+            <label className="text-xs font-semibold text-text-secondary block">
+              Opening bowler ({bowlingTeam?.name || "Bowling team"})
+            </label>
+            <div className="relative">
+              <select
+                value={bowler}
+                onChange={(e) => setBowler(e.target.value)}
+                aria-label="Select opening bowler"
+                className="w-full min-h-[44px] bg-bg-elevated border border-border-strong rounded-lg pl-3.5 pr-10 text-sm text-text-primary outline-none focus:border-brand appearance-none cursor-pointer"
+              >
+                <option value="" className="bg-bg-secondary text-text-dim">
+                  Select opening bowler
+                </option>
+                {bowlingTeam?.fullPlayers?.map((p: any) => (
+                  <option key={p.id} value={p.id} className="bg-bg-secondary text-white">
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown
+                size={16}
+                className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+              />
+            </div>
+          </div>
+
+          <AnimatePresence>
+            {error && (
+              <motion.div
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0 }}
+                className="p-3.5 bg-red-500/10 border border-red-500/30 rounded-lg flex items-center gap-2.5 text-sm text-red-400"
+              >
+                <AlertTriangle size={16} className="shrink-0" />
+                <span>{error}</span>
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
 
-        <AnimatePresence>
-          {error && (
-            <motion.div
-              initial={{ opacity: 0, y: 20 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="mt-12 p-6 bg-red-500/10 border border-red-500/20 rounded-[2rem] flex items-center gap-5 shadow-inner"
-            >
-              <div className="w-10 h-10 bg-red-500 text-white rounded-full flex items-center justify-center shrink-0 shadow-lg shadow-red-500/20">
-                <X size={20} />
-              </div>
-              <p className="text-xs font-black uppercase tracking-widest text-red-500 italic leading-none">
-                {error}
-              </p>
-            </motion.div>
-          )}
-        </AnimatePresence>
-
-        <div className="flex flex-col md:flex-row gap-6 mt-16 pt-12 border-t border-white/5 relative z-10">
+        <div className="shrink-0 flex flex-col-reverse sm:flex-row gap-2.5 px-5 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-border-main bg-bg-secondary">
           <button
-            onClick={handleStart}
-            className="flex-1 py-7 bg-brand text-black rounded-[2.5rem] font-black uppercase italic tracking-[0.3em] shadow-[0_20px_50px_rgba(255,255,255,0.05)] hover:bg-white hover:scale-[1.02] active:scale-95 transition-all text-xl"
+            type="button"
+            onClick={onClose}
+            className="sm:w-32 min-h-[44px] border border-border-strong rounded-lg text-sm font-medium text-text-primary hover:bg-bg-elevated transition-colors"
           >
-            Commence Match
+            Cancel
           </button>
           <button
-            onClick={onClose}
-            className="px-12 py-7 text-[11px] font-black uppercase tracking-[0.4em] text-text-dim hover:text-white transition-all italic"
+            type="button"
+            onClick={handleStart}
+            disabled={!striker || !nonStriker || !bowler || striker === nonStriker}
+            className={`flex-1 min-h-[48px] rounded-lg font-semibold text-base transition-colors ${
+              !striker || !nonStriker || !bowler || striker === nonStriker
+                ? "bg-bg-surface text-text-dim cursor-not-allowed"
+                : "bg-brand text-black hover:bg-brand-hover"
+            }`}
           >
-            Dismiss
+            Start match
           </button>
         </div>
       </motion.div>
@@ -5667,6 +5864,7 @@ function MatchesSection({
   const [matchBalls, setMatchBalls] = useState<any[]>([]);
   const [loadingStats, setLoadingStats] = useState(false);
   const [setupMatch, setSetupMatch] = useState<any | null>(null);
+  const [startMatchError, setStartMatchError] = useState("");
   const [statusFilter, setStatusFilter] = useState<
     "all" | "scheduled" | "live" | "completed"
   >("all");
@@ -5686,53 +5884,78 @@ function MatchesSection({
   }, [matches, searchParams, selectedMatchStats]);
 
   const [activeInningsToggle, setActiveInningsToggle] = useState<Record<string, number>>({});
-  const statusCounts = {
-    all: matches.length,
-    scheduled: matches.filter((m) => m.status === "scheduled").length,
-    live: matches.filter((m) => m.status === "live").length,
-    completed: matches.filter((m) => m.status === "completed").length,
-  };
+  const orderedMatches = useMemo(() => sortAndNumberMatches(matches), [matches]);
+  const matchNumberMap = useMemo(() => getMatchNumberMap(matches), [matches]);
 
-  const filteredMatches = matches.filter(
-    (m) => statusFilter === "all" || m.status === statusFilter,
+  const statusCounts = useMemo(
+    () => ({
+      all: orderedMatches.length,
+      scheduled: orderedMatches.filter((m) => m.status === "scheduled").length,
+      live: orderedMatches.filter((m) => m.status === "live").length,
+      completed: orderedMatches.filter((m) => m.status === "completed").length,
+    }),
+    [orderedMatches],
+  );
+
+  const filteredMatches = useMemo(
+    () =>
+      orderedMatches.filter(
+        (m) => statusFilter === "all" || m.status === statusFilter,
+      ),
+    [orderedMatches, statusFilter],
   );
 
   const handleStartMatch = async (setupData: any) => {
     if (!setupMatch) return;
+    setStartMatchError("");
     try {
       const matchRef = doc(db, "matches", setupMatch.id);
 
-      // Update match with initialization data
-      const updateData = {
-        status: "live",
-        currentInnings: 1,
-        isFreeHit: false,
-        battingFirst: setupData.battingFirst,
-        // If teamA bats first, currentBatting is teamA
-        currentBattingTeamId:
-          setupData.battingFirst === "teamA"
-            ? setupMatch.teamAId
-            : setupMatch.teamBId,
-        strikerId: setupData.strikerId || null,
-        strikerName: setupData.strikerName || null,
-        strikerRole: setupData.strikerRole || null,
-        strikerPhotoUrl: setupData.strikerPhotoUrl || null,
-        nonStrikerId: setupData.nonStrikerId || null,
-        nonStrikerName: setupData.nonStrikerName || null,
-        nonStrikerRole: setupData.nonStrikerRole || null,
-        nonStrikerPhotoUrl: setupData.nonStrikerPhotoUrl || null,
-        bowlerId: setupData.bowlerId || null,
-        bowlerName: setupData.bowlerName || null,
-        bowlerRole: setupData.bowlerRole || null,
-        bowlerPhotoUrl: setupData.bowlerPhotoUrl || null,
-        strikerRuns: 0,
-        strikerBalls: 0,
-        nonStrikerRuns: 0,
-        nonStrikerBalls: 0,
-      };
+      const started = await runTransaction(db, async (transaction) => {
+        const matchSnap = await transaction.get(matchRef);
+        if (!matchSnap.exists() || matchSnap.data().status !== "scheduled") {
+          return false;
+        }
 
-      await updateDoc(matchRef, updateData);
-      
+        // Update match with initialization data
+        const updateData = {
+          status: "live",
+          currentInnings: 1,
+          isFreeHit: false,
+          battingFirst: setupData.battingFirst,
+          // If teamA bats first, currentBatting is teamA
+          currentBattingTeamId:
+            setupData.battingFirst === "teamA"
+              ? setupMatch.teamAId
+              : setupMatch.teamBId,
+          strikerId: setupData.strikerId || null,
+          strikerName: setupData.strikerName || null,
+          strikerRole: setupData.strikerRole || null,
+          strikerPhotoUrl: setupData.strikerPhotoUrl || null,
+          nonStrikerId: setupData.nonStrikerId || null,
+          nonStrikerName: setupData.nonStrikerName || null,
+          nonStrikerRole: setupData.nonStrikerRole || null,
+          nonStrikerPhotoUrl: setupData.nonStrikerPhotoUrl || null,
+          bowlerId: setupData.bowlerId || null,
+          bowlerName: setupData.bowlerName || null,
+          bowlerRole: setupData.bowlerRole || null,
+          bowlerPhotoUrl: setupData.bowlerPhotoUrl || null,
+          strikerRuns: 0,
+          strikerBalls: 0,
+          nonStrikerRuns: 0,
+          nonStrikerBalls: 0,
+        };
+
+        transaction.update(matchRef, updateData);
+        return true;
+      });
+
+      if (!started) {
+        setSetupMatch(null);
+        setStartMatchError("This match has already started or finished.");
+        return;
+      }
+
       // Dispatch match start notifications asynchronously without blocking navigation
       sendMatchStartNotifications(setupMatch, tournamentName || "Cricket Tournament").catch(console.error);
 
@@ -5869,7 +6092,11 @@ function MatchesSection({
         }
       };
 
+      const batchBaseMs = Date.now();
       const createScheduledMatch = async (team1: any, team2: any, matchIdx: number) => {
+        if (!team1?.id || !team2?.id || team1.id === team2.id) {
+          throw new Error("A match must have two different teams.");
+        }
         let finalDate = autoStartDate || "";
         if (autoStartDate && autoInterval !== "0") {
           const daysToAdd = matchIdx * Number(autoInterval || "1");
@@ -5893,7 +6120,7 @@ function MatchesSection({
             teamA: { runs: 0, wickets: 0, overs: 0 },
             teamB: { runs: 0, wickets: 0, overs: 0 },
           },
-          createdAt: new Date().toISOString(),
+          createdAt: new Date(batchBaseMs + matchIdx).toISOString(),
         });
       };
 
@@ -5902,7 +6129,7 @@ function MatchesSection({
         if (roundRobinCount !== "all") {
           const limit = Number(roundRobinCount);
           if (teams.length < limit) {
-            setMatchError(`You have only registered ${teams.length} teams. Please register at least ${limit} teams to generate standard fixtures for them.`);
+            setMatchError(`You have only registered ${teams.length} teams. Please register at least ${limit} teams to auto-schedule matches for them.`);
             setIsGeneratingPlayoffs(false);
             return;
           }
@@ -5911,7 +6138,7 @@ function MatchesSection({
         }
 
         if (targetTeams.length < 2) {
-          setMatchError("Please register at least 2 teams to generate round-robin fixtures.");
+          setMatchError("Please register at least 2 teams to schedule round-robin matches.");
           setIsGeneratingPlayoffs(false);
           return;
         }
@@ -6035,26 +6262,27 @@ function MatchesSection({
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-4 bg-white/5 p-4 px-4 sm:px-6 rounded-2xl border border-white/5 shadow-inner">
+    <div className="space-y-5">
+      <div className="flex flex-col gap-3 bg-bg-secondary p-4 sm:p-5 rounded-xl border border-border-main">
         {/* Top / Filter Row */}
-        <div className="flex flex-wrap items-center justify-between gap-4 w-full">
-          <div className="flex items-center gap-3">
-            <Trophy size={14} className="text-brand" />
-            <span className="text-[10px] sm:text-xs font-black uppercase tracking-[0.2em] text-text-dim italic">
-              Match Center
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 w-full">
+          <div className="flex items-center gap-2.5">
+            <Trophy size={16} className="text-brand shrink-0" />
+            <span className="text-sm font-semibold text-text-primary">
+              Matches
             </span>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-4 flex-1 justify-end">
-            <div className="relative group w-full sm:max-w-[200px]">
+          <div className="flex items-center gap-2 w-full sm:w-auto">
+            <div className="relative flex-1 sm:flex-none sm:min-w-[190px]">
               <select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value as any)}
-                className="w-full appearance-none bg-white/5 border border-white/10 rounded-xl px-4 py-2 sm:py-2.5 pr-10 text-[9px] sm:text-[10px] font-black uppercase tracking-widest text-white outline-none focus:ring-1 focus:ring-brand hover:bg-white/10 transition-all cursor-pointer shadow-xl text-right sm:text-left"
+                aria-label="Filter matches by status"
+                className="w-full min-h-[44px] appearance-none bg-bg-elevated border border-border-strong rounded-lg pl-3.5 pr-10 text-sm font-medium text-text-primary outline-none focus:border-brand cursor-pointer"
               >
                 <option value="all" className="bg-bg-secondary text-white">
-                  All Fixtures ({statusCounts.all})
+                  All matches ({statusCounts.all})
                 </option>
                 <option value="scheduled" className="bg-bg-secondary text-white">
                   Scheduled ({statusCounts.scheduled})
@@ -6066,51 +6294,59 @@ function MatchesSection({
                   Completed ({statusCounts.completed})
                 </option>
               </select>
-              <div className="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none text-text-dim group-hover:text-brand transition-colors">
-                <ChevronDown size={14} />
-              </div>
+              <ChevronDown
+                size={16}
+                className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+              />
             </div>
 
             {isOrganizer && (
-              <div className="hidden sm:flex items-center gap-2">
+              <div className="hidden sm:flex items-center gap-2 shrink-0">
                 <button
-                  onClick={() => setShowPlayoffsModal(true)}
-                  className="px-4 py-2 bg-purple-500 text-white rounded-lg font-black uppercase tracking-widest text-[9px] hover:bg-purple-400 transition-all shadow-lg shadow-purple-500/20"
+                  onClick={() => { setMatchError(""); setShowPlayoffsModal(true); }}
+                  className="min-h-[44px] px-3.5 bg-purple-500/15 hover:bg-purple-500 border border-purple-500/30 text-purple-300 hover:text-white rounded-lg font-semibold text-sm transition-colors"
                 >
-                  ⚡ Auto
+                  Auto-schedule
                 </button>
                 <button
-                  onClick={() => setShowMatchModal(true)}
-                  className="px-4 py-2 bg-brand text-black rounded-lg font-black uppercase tracking-widest text-[9px] hover:bg-white transition-all shadow-lg shadow-brand/20"
+                  onClick={() => { setMatchError(""); setShowMatchModal(true); }}
+                  className="min-h-[44px] px-4 bg-brand text-black rounded-lg font-semibold text-sm hover:bg-brand-hover transition-colors flex items-center gap-1.5"
                 >
-                  + Add
+                  <Plus size={16} /> Schedule
                 </button>
               </div>
             )}
           </div>
         </div>
 
-        {/* Live Matches 3-Column Indicator */}
-        {matches.filter((m) => m.status === "live").length > 0 && (
-          <div className="w-full grid grid-cols-1 gap-2 border-t border-white/5 pt-4">
-            {matches.filter((m) => m.status === "live").map((m) => {
+        {/* Live Matches Indicator */}
+        {orderedMatches.filter((m) => m.status === "live").length > 0 && (
+          <div className="w-full grid grid-cols-1 gap-2 border-t border-border-main pt-3">
+            {orderedMatches.filter((m) => m.status === "live").map((m) => {
               const currentInnings = m.currentInnings || 1;
               const isFirstInnings = currentInnings === 1;
               const isBattingA = (m.battingFirst || 'teamA') === 'teamA';
-              const battingTeamName = isFirstInnings 
+              const battingTeamName = isFirstInnings
                   ? (isBattingA ? m.teamAName : m.teamBName)
                   : (isBattingA ? m.teamBName : m.teamAName);
-              
+
               return (
-                <div key={m.id} className={`grid grid-cols-3 items-center gap-2 px-4 py-3 rounded-xl border shadow-inner text-[10px] sm:text-xs font-black uppercase tracking-widest italic ${isFirstInnings ? 'bg-orange-500/10 border-orange-500/20 text-orange-500' : 'bg-blue-500/10 border-blue-500/20 text-blue-500'}`}>
-                  <div className="truncate text-left pr-2" title={battingTeamName}>
-                    {battingTeamName}
+                <div
+                  key={m.id}
+                  className={`grid grid-cols-3 items-center gap-2 px-3.5 py-2.5 rounded-lg border text-xs font-semibold ${
+                    isFirstInnings
+                      ? 'bg-orange-500/10 border-orange-500/25 text-orange-400'
+                      : 'bg-blue-500/10 border-blue-500/25 text-blue-400'
+                  }`}
+                >
+                  <div className="truncate text-left" title={`${m.matchLabel} · ${battingTeamName}`}>
+                    {m.matchLabel} · {battingTeamName}
                   </div>
-                  <div className="text-center opacity-80 whitespace-nowrap">
+                  <div className="text-center whitespace-nowrap tabular-nums">
                     Innings {currentInnings}
                   </div>
-                  <div className="flex items-center justify-end gap-2">
-                    <div className={`w-2 h-2 animate-pulse rounded-full ${isFirstInnings ? 'bg-orange-500' : 'bg-blue-500'}`} />
+                  <div className="flex items-center justify-end gap-1.5">
+                    <span className={`w-2 h-2 animate-pulse rounded-full ${isFirstInnings ? 'bg-orange-400' : 'bg-blue-400'}`} />
                     <span>Live</span>
                   </div>
                 </div>
@@ -6120,104 +6356,186 @@ function MatchesSection({
         )}
 
         {isOrganizer && (
-          <div className="flex sm:hidden items-center justify-between gap-2 border-t border-white/5 pt-4">
+          <div className="grid grid-cols-2 sm:hidden gap-2 border-t border-border-main pt-3">
             <button
-              onClick={() => setShowPlayoffsModal(true)}
-              className="flex-1 px-4 py-2.5 bg-purple-500 text-white rounded-lg font-black uppercase tracking-widest text-[10px] hover:bg-purple-400 transition-all shadow-lg shadow-purple-500/20 text-center"
+              onClick={() => { setMatchError(""); setShowPlayoffsModal(true); }}
+              className="min-h-[44px] px-3 bg-purple-500/15 hover:bg-purple-500 border border-purple-500/30 text-purple-300 hover:text-white rounded-lg font-semibold text-xs transition-colors text-center"
             >
-              ⚡ Auto-Schedule
+              Auto-schedule
             </button>
             <button
-              onClick={() => setShowMatchModal(true)}
-              className="flex-1 px-4 py-2.5 bg-brand text-black rounded-lg font-black uppercase tracking-widest text-[10px] hover:bg-white transition-all shadow-lg shadow-brand/20 text-center"
+              onClick={() => { setMatchError(""); setShowMatchModal(true); }}
+              className="min-h-[44px] px-3 bg-brand text-black rounded-lg font-semibold text-xs hover:bg-brand-hover transition-colors text-center"
             >
-              + Schedule Match
+              + Schedule match
             </button>
           </div>
         )}
       </div>
 
-      <div className="flex flex-col gap-5 sm:gap-6 lg:gap-8">
-        {filteredMatches.map((match) => (
+      {startMatchError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-sm"
+        >
+          <span>{startMatchError}</span>
+          <button
+            type="button"
+            onClick={() => setStartMatchError("")}
+            aria-label="Dismiss message"
+            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg hover:bg-amber-500/15 transition-colors shrink-0"
+          >
+            <X size={16} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      <div className="flex flex-col gap-4">
+        {filteredMatches.map((match) => {
+          const awaitingFinalization = isMatchAwaitingFinalization(match, teams, defaultOvers);
+          return (
           <div
             key={match.id}
-            className={`bg-bg-secondary border border-white/5 rounded-[20px] sm:rounded-3xl mb-[20px] pt-[16px] pb-[16px] pl-[14px] pr-[14px] sm:p-5 lg:p-6 space-y-4 sm:space-y-6 shadow-xl group hover:border-brand/50 transition-all relative flex flex-col justify-between overflow-hidden cursor-pointer hover:bg-white/[0.02] text-[16px] leading-[20px] sm:text-base`}
+            className="bg-bg-secondary border border-border-main rounded-xl p-4 sm:p-5 space-y-4 group hover:border-border-strong transition-colors cursor-pointer"
             onClick={() => {
               fetchMatchStats(match);
             }}
           >
-            <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-white/5 to-transparent group-hover:via-brand/40 transition-all" />
-
-            <div className="flex items-center justify-between relative z-10">
-              <div className="flex items-center gap-2.5 px-3.5 py-1.5 bg-white/5 border border-white/10 rounded-xl backdrop-blur-md">
-                <div
-                  className={`w-2 h-2 rounded-full ${match.status === "live" ? "bg-brand animate-pulse" : match.status === "completed" ? "bg-green-400" : "bg-text-dim/30"}`}
-                />
-                <span className="text-[10px] font-black uppercase tracking-[0.2em] text-white/50 italic leading-none">
-                  {match.status}
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center flex-wrap gap-2 min-w-0">
+                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-bg-elevated text-text-primary border border-border-strong tabular-nums">
+                  {match.matchLabel}
+                </span>
+                <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${
+                  awaitingFinalization
+                    ? "bg-amber-500/15 text-amber-400 border-amber-500/30"
+                    : match.status === "live"
+                      ? "bg-brand/15 text-brand border-brand/30 capitalize"
+                      : match.status === "completed"
+                        ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/25 capitalize"
+                        : "bg-bg-elevated text-text-secondary border-border-strong capitalize"
+                }`}>
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      awaitingFinalization
+                        ? "bg-amber-400"
+                        : match.status === "live"
+                          ? "bg-brand animate-pulse"
+                          : match.status === "completed"
+                            ? "bg-emerald-400"
+                            : "bg-text-dim"
+                    }`}
+                  />
+                  {awaitingFinalization
+                    ? "Awaiting finalization"
+                    : match.status === "innings_completed"
+                      ? "Innings break"
+                      : match.status}
                 </span>
                 {match.status === "completed" && match.aiSummary && (
-                  <span className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[8px] font-black uppercase tracking-wider bg-brand/10 text-brand border border-brand/20 ml-1" title="AI Match Summary Available">
-                    <Check size={8} strokeWidth={4} /> AI Summary
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-brand/10 text-brand border border-brand/20">
+                    <Check size={12} /> Summary
                   </span>
                 )}
                 {match.status === "completed" && match.potmName && (
-                  <span className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[8px] font-black uppercase tracking-wider bg-amber-500/10 text-amber-500 border border-amber-500/20 ml-1" title={`Player of the Match: ${match.potmName}`}>
-                    <Trophy size={8} strokeWidth={4} /> POTM: {match.potmName}
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                    <Trophy size={12} /> {match.potmName}
                   </span>
                 )}
               </div>
-              <div className="flex flex-col items-end gap-1">
-                <div className="flex items-center gap-2 text-[9px] font-bold text-text-dim/60 uppercase tracking-widest italic">
-                  <MapPin size={10} className="text-brand/40" />
-                  {match.venue || "TBA"}
-                </div>
-                {(match.matchDate || match.matchTime) && (
-                  <div className="flex items-center gap-2 text-[8px] font-black text-brand/60 uppercase tracking-widest italic">
-                    <Calendar size={10} />
-                    {match.matchDate || ""} {match.matchTime || ""}
+              <div className="flex items-start gap-2 shrink-0">
+                <div className="hidden sm:flex flex-col items-end gap-0.5 text-xs text-text-secondary">
+                  <div className="flex items-center gap-1">
+                    <MapPin size={12} className="text-text-dim" />
+                    <span>{match.venue || "Venue not set"}</span>
                   </div>
+                  {(match.matchDate || match.matchTime) && (
+                    <div className="flex items-center gap-1 text-text-dim tabular-nums">
+                      <Calendar size={12} />
+                      <span>{match.matchDate || ""} {match.matchTime || ""}</span>
+                    </div>
+                  )}
+                </div>
+                {isOrganizer && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMatchToDelete(match.id);
+                    }}
+                    aria-label="Delete match"
+                    className="min-w-[40px] min-h-[40px] flex items-center justify-center text-text-secondary hover:text-red-400 bg-bg-elevated hover:bg-red-500/10 rounded-lg transition-colors"
+                  >
+                    <Trash2 size={15} />
+                  </button>
                 )}
               </div>
-              {isOrganizer && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setMatchToDelete(match.id);
-                  }}
-                  className="p-2.5 text-text-dim hover:text-red-500 bg-white/5 hover:bg-red-500/10 rounded-xl transition-all"
-                >
-                  <Trash2 size={14} />
-                </button>
+            </div>
+
+            <div className="flex sm:hidden flex-wrap items-center gap-x-4 gap-y-1 text-xs text-text-secondary">
+              <div className="flex items-center gap-1">
+                <MapPin size={12} className="text-text-dim" />
+                <span>{match.venue || "Venue not set"}</span>
+              </div>
+              {(match.matchDate || match.matchTime) && (
+                <div className="flex items-center gap-1 tabular-nums">
+                  <Calendar size={12} className="text-text-dim" />
+                  <span>{match.matchDate || ""} {match.matchTime || ""}</span>
+                </div>
               )}
             </div>
 
-            <div className="flex flex-col gap-6 items-center">
-              <div className="flex items-center justify-between w-full gap-4">
-                <div className="flex-1 text-center space-y-3">
-                  <div className="w-14 h-14 sm:w-16 sm:h-16 bg-white/5 border border-white/10 rounded-2xl mx-auto flex items-center justify-center font-black italic text-brand text-2xl group-hover:scale-105 transition-transform shadow-inner">
-                    {match.teamAName?.charAt(0)}
-                  </div>
-                  <div className="text-sm font-black uppercase italic text-white tracking-tight leading-tight truncate">
-                    {match.teamAName}
-                  </div>
-                </div>
+            <div className="flex flex-col gap-4 items-center">
+              <div className="flex items-center justify-between w-full gap-3">
+                {(() => {
+                  const teamAObj = teams.find((t) => t.id === match.teamAId);
+                  const teamBObj = teams.find((t) => t.id === match.teamBId);
+                  return (
+                    <>
+                      <div className="flex-1 min-w-0 text-center space-y-2">
+                        <div className="w-12 h-12 sm:w-14 sm:h-14 bg-bg-elevated border border-border-strong rounded-xl mx-auto flex items-center justify-center font-bold text-brand text-xl overflow-hidden">
+                          {teamAObj?.logoUrl ? (
+                            <img
+                              src={teamAObj.logoUrl}
+                              alt={match.teamAName || "Team A"}
+                              className="w-full h-full object-cover"
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                            />
+                          ) : (
+                            match.teamAName?.charAt(0)
+                          )}
+                        </div>
+                        <div className="text-sm font-bold text-text-primary leading-tight truncate px-1">
+                          {match.teamAName}
+                        </div>
+                      </div>
 
-                <div className="shrink-0 flex flex-col items-center">
-                  <div className="text-[10px] font-black uppercase tracking-[0.4em] text-text-dim italic">
-                    VS
-                  </div>
-                  <div className="w-px h-12 bg-white/10 my-2" />
-                </div>
+                      <div className="shrink-0 flex flex-col items-center">
+                        <span className="text-xs font-semibold text-text-dim">vs</span>
+                        <div className="w-px h-8 bg-border-main my-1" />
+                      </div>
 
-                <div className="flex-1 text-center space-y-3">
-                  <div className="w-14 h-14 sm:w-16 sm:h-16 bg-white/5 border border-white/10 rounded-2xl mx-auto flex items-center justify-center font-black italic text-brand text-2xl group-hover:scale-105 transition-transform shadow-inner">
-                    {match.teamBName?.charAt(0)}
-                  </div>
-                  <div className="text-sm font-black uppercase italic text-white tracking-tight leading-tight truncate">
-                    {match.teamBName}
-                  </div>
-                </div>
+                      <div className="flex-1 min-w-0 text-center space-y-2">
+                        <div className="w-12 h-12 sm:w-14 sm:h-14 bg-bg-elevated border border-border-strong rounded-xl mx-auto flex items-center justify-center font-bold text-brand text-xl overflow-hidden">
+                          {teamBObj?.logoUrl ? (
+                            <img
+                              src={teamBObj.logoUrl}
+                              alt={match.teamBName || "Team B"}
+                              className="w-full h-full object-cover"
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                            />
+                          ) : (
+                            match.teamBName?.charAt(0)
+                          )}
+                        </div>
+                        <div className="text-sm font-bold text-text-primary leading-tight truncate px-1">
+                          {match.teamBName}
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
 
               {(match.status === "completed" || match.status === "live") && (() => {
@@ -6229,17 +6547,17 @@ function MatchesSection({
                 const battingName = isTeamA ? match.teamAName : match.teamBName;
 
                 return (
-                  <div className="w-full mt-4 flex flex-col gap-4">
-                    <div className="flex bg-white/5 p-1 rounded-xl border border-white/10">
+                  <div className="w-full flex flex-col gap-3">
+                    <div className="flex bg-bg-main p-1 rounded-lg border border-border-main gap-1">
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
                           setActiveInningsToggle((prev) => ({ ...prev, [match.id]: 1 }));
                         }}
-                        className={`flex-1 py-2 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all ${
+                        className={`flex-1 min-h-[38px] rounded-md text-xs font-semibold transition-colors ${
                           currentInningsNum === 1
-                            ? "bg-brand text-black shadow-lg shadow-brand/20"
-                            : "text-text-dim hover:text-white"
+                            ? "bg-brand text-black"
+                            : "text-text-secondary hover:text-text-primary"
                         }`}
                       >
                         Innings 1
@@ -6250,80 +6568,59 @@ function MatchesSection({
                             e.stopPropagation();
                             setActiveInningsToggle((prev) => ({ ...prev, [match.id]: 2 }));
                           }}
-                          className={`flex-1 py-2 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all ${
+                          className={`flex-1 min-h-[38px] rounded-md text-xs font-semibold transition-colors ${
                             currentInningsNum === 2
-                              ? "bg-brand text-black shadow-lg shadow-brand/20"
-                              : "text-text-dim hover:text-white"
+                              ? "bg-brand text-black"
+                              : "text-text-secondary hover:text-text-primary"
                           }`}
                         >
                           Innings 2
                         </button>
                       )}
                     </div>
-                    
-                    <div className="flex items-center gap-3 sm:gap-10 bg-white/5 p-3 sm:p-6 py-3 sm:py-5 rounded-xl sm:rounded-3xl border border-white/10 w-full justify-center backdrop-blur-xl relative overflow-hidden group/score">
-                      <div className="absolute inset-0 bg-white/[0.01] pointer-events-none" />
+
+                    <div className="flex items-center justify-center bg-bg-main p-4 rounded-xl border border-border-main">
                       <div className="text-center">
-                        <div className="text-[8px] sm:text-[10px] font-bold uppercase tracking-[0.2em] text-text-dim italic mb-1.5 sm:mb-2">
-                          {battingName} (Batting)
+                        <div className="text-xs font-medium text-text-secondary mb-1">
+                          {battingName} (batting)
                         </div>
-                        <div className="text-xl sm:text-3xl font-black italic text-white tracking-tighter flex items-center justify-center overflow-hidden">
-                          <AnimatePresence mode="popLayout">
-                            <motion.div
-                              key={`runs-${score.runs}`}
-                              initial={{ y: 20, opacity: 0 }}
-                              animate={{ y: 0, opacity: 1 }}
-                              exit={{ y: -20, opacity: 0 }}
-                              transition={{ duration: 0.3, ease: "backOut" }}
-                              className="inline-block"
-                            >
-                              {score.runs}
-                            </motion.div>
-                          </AnimatePresence>
-                          <span className="text-xs sm:text-base text-brand mx-1">
-                            /
-                          </span>
-                          <AnimatePresence mode="popLayout">
-                            <motion.div
-                              key={`wickets-${score.wickets}`}
-                              initial={{ y: 20, opacity: 0 }}
-                              animate={{ y: 0, opacity: 1 }}
-                              exit={{ y: -20, opacity: 0 }}
-                              transition={{ duration: 0.3, ease: "backOut" }}
-                              className="inline-block"
-                            >
-                              {score.wickets}
-                            </motion.div>
-                          </AnimatePresence>
+                        <div className="text-2xl sm:text-3xl font-bold text-text-primary tabular-nums flex items-center justify-center">
+                          <span>{score.runs}</span>
+                          <span className="text-brand mx-0.5">/</span>
+                          <span>{score.wickets}</span>
                         </div>
-                        <div className="text-[8px] sm:text-[10px] font-black text-brand uppercase tracking-[0.2em] italic mt-1 sm:mt-2">
-                          {score.overs} OV
+                        <div className="text-xs font-medium text-brand tabular-nums mt-0.5">
+                          {formatOversLabel(score.overs)}
                         </div>
                       </div>
                     </div>
+                    {match.status === "completed" && (
+                      <div className="px-3 py-2 rounded-lg bg-brand/10 border border-brand/25 text-center text-xs sm:text-sm font-semibold text-amber-300">
+                        {getMatchResultText(match, teams)}
+                      </div>
+                    )}
                   </div>
                 );
               })()}
             </div>
 
-            <div className="pt-6 sm:pt-8 border-t border-white/10 flex flex-col gap-3 sm:gap-4">
+            <div className="pt-3 border-t border-border-main flex flex-col sm:flex-row gap-2.5">
               {(match.status === "completed" || match.status === "live") && (
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
                     fetchMatchStats(match);
                   }}
-                  className="w-full py-4 sm:py-5 bg-white/5 hover:bg-white text-text-dim hover:text-black rounded-xl sm:rounded-2xl text-[9px] sm:text-[10px] font-black uppercase tracking-[0.3em] italic transition-all flex items-center justify-center gap-2 sm:gap-3 border border-white/5 hover:border-white shadow-xl"
+                  className="flex-1 min-h-[44px] px-4 bg-bg-elevated hover:bg-border-strong text-text-primary rounded-lg text-sm font-medium transition-colors flex items-center justify-center gap-2 border border-border-strong"
                 >
-                  {match.status === "live" ? (
+                  {match.status === "live" && !awaitingFinalization ? (
                     <>
-                      <div className="w-1.5 h-1.5 rounded-full bg-brand animate-pulse" />
-                      Match Live Center
+                      <span className="w-2 h-2 rounded-full bg-brand animate-pulse" />
+                      Live scorecard
                     </>
                   ) : (
                     <>
-                      <BarChart2 size={14} className="sm:w-4 sm:h-4" /> Analytic
-                      Portal
+                      <BarChart2 size={16} /> Scorecard
                     </>
                   )}
                 </button>
@@ -6334,88 +6631,79 @@ function MatchesSection({
                     e.stopPropagation();
                     setSetupMatch(match);
                   }}
-                  className="w-full py-4 sm:py-5 bg-brand text-black rounded-xl sm:rounded-2xl text-[10px] sm:text-[11px] font-black uppercase tracking-[0.3em] sm:tracking-[0.4em] italic hover:bg-white hover:scale-[1.02] active:scale-[0.98] transition-all shadow-[0_20px_40px_-10px_rgba(255,255,255,0.05)] flex items-center justify-center gap-2 sm:gap-3"
+                  className="flex-1 min-h-[44px] px-4 bg-brand text-black rounded-lg text-sm font-semibold hover:bg-brand-hover transition-colors flex items-center justify-center gap-2"
                 >
-                  <Play
-                    size={14}
-                    fill="currentColor"
-                    className="sm:w-4 sm:h-4"
-                  />{" "}
-                  Initiate Scoring
+                  <Play size={15} fill="currentColor" /> Start match
                 </button>
               )}
               {match.status === "live" && (
-                <div onClick={(e) => e.stopPropagation()}>
+                <div className="flex-1" onClick={(e) => e.stopPropagation()}>
                   <Link
                     to={`/scoring/${match.id}`}
-                    className="w-full py-4 sm:py-5 bg-brand text-black rounded-xl sm:rounded-2xl text-[10px] sm:text-[11px] font-black uppercase tracking-[0.3em] sm:tracking-[0.4em] italic hover:bg-white hover:scale-[1.02] active:scale-[0.98] transition-all shadow-[0_20px_40px_-10px_rgba(255,255,255,0.1)] flex items-center justify-center gap-2 sm:gap-3 underline decoration-4 underline-offset-8"
+                    className="w-full min-h-[44px] px-4 bg-brand text-black rounded-lg text-sm font-semibold hover:bg-brand-hover transition-colors flex items-center justify-center gap-2"
                   >
-                    <Play
-                      size={14}
-                      fill="currentColor"
-                      className="sm:w-4 sm:h-4"
-                    />{" "}
-                    {isOrganizer ? "Resume War Room" : "View Live Score"}
+                    {awaitingFinalization ? (
+                      <>
+                        <Check size={15} />{" "}
+                        {isOrganizer ? "Finalize match" : "View result"}
+                      </>
+                    ) : (
+                      <>
+                        <Play size={15} fill="currentColor" />{" "}
+                        {isOrganizer ? "Resume scoring" : "View live score"}
+                      </>
+                    )}
                   </Link>
                 </div>
               )}
               {match.status === "completed" && (
-                <div onClick={(e) => e.stopPropagation()}>
+                <div className="flex-1" onClick={(e) => e.stopPropagation()}>
                   {isOrganizer ? (
                     <button
-                      onClick={() => setEditCompletedMatch(match)}
-                      className="w-full py-4 sm:py-5 bg-white/10 text-white rounded-xl sm:rounded-2xl text-[10px] sm:text-[11px] font-black uppercase tracking-[0.3em] sm:tracking-[0.4em] italic hover:bg-white/20 transition-all flex items-center justify-center gap-2 sm:gap-3 border border-white/10"
+                      onClick={() => { setMatchError(""); setEditCompletedMatch(match); }}
+                      className="w-full min-h-[44px] px-4 bg-bg-elevated text-text-primary rounded-lg text-sm font-medium hover:bg-border-strong transition-colors flex items-center justify-center gap-2 border border-border-strong"
                     >
-                      <Play
-                        size={14}
-                        fill="currentColor"
-                        className="sm:w-4 sm:h-4"
-                      />{" "}
-                      Edit Match Score
+                      <Edit size={15} /> Edit score
                     </button>
                   ) : (
                     <Link
                       to={`/scoring/${match.id}`}
-                      className="w-full py-4 sm:py-5 bg-white/10 text-white rounded-xl sm:rounded-2xl text-[10px] sm:text-[11px] font-black uppercase tracking-[0.3em] sm:tracking-[0.4em] italic hover:bg-white/20 transition-all flex items-center justify-center gap-2 sm:gap-3 border border-white/10"
+                      className="w-full min-h-[44px] px-4 bg-bg-elevated text-text-primary rounded-lg text-sm font-medium hover:bg-border-strong transition-colors flex items-center justify-center gap-2 border border-border-strong"
                     >
-                      <Play
-                        size={14}
-                        fill="currentColor"
-                        className="sm:w-4 sm:h-4"
-                      />{" "}
-                      View Match Details
+                      <Play size={15} fill="currentColor" /> View details
                     </Link>
                   )}
                 </div>
               )}
               {match.status === "scheduled" && !isOrganizer && (
-                <div className="w-full py-5 text-center bg-white/5 border border-white/10 rounded-2xl text-[10px] font-black uppercase tracking-[0.5em] text-text-dim/50 italic">
-                  Match Scheduled
+                <div className="w-full min-h-[44px] flex items-center justify-center bg-bg-main border border-border-main rounded-lg text-sm text-text-secondary">
+                  Scheduled
                 </div>
               )}
             </div>
           </div>
-        ))}
+          );
+        })}
       </div>
       {filteredMatches.length === 0 && (
-        <div className="flex flex-col items-center justify-center p-6 sm:p-8 md:p-12 bg-white/5 border border-white/5 rounded-[2.5rem] text-center space-y-6 shadow-inner">
-          <Calendar size={48} className="text-brand opacity-80" />
-          <div className="space-y-2 max-w-md">
-            <h3 className="text-xl sm:text-2xl font-black uppercase italic text-white tracking-tighter">
-              No Matches Yet
+        <div className="flex flex-col items-center justify-center p-8 sm:p-10 bg-bg-secondary border border-border-main rounded-xl text-center space-y-4">
+          <Calendar size={36} className="text-brand/80" />
+          <div className="space-y-1.5 max-w-md">
+            <h3 className="text-lg font-bold text-text-primary">
+              No matches yet
             </h3>
-            <p className="text-[10px] font-bold uppercase tracking-widest text-text-dim leading-relaxed">
+            <p className="text-sm text-text-secondary leading-relaxed">
               {isOrganizer
-                ? "Get the tournament started by scheduling the first fixture. Select teams, venue, and time."
-                : "The organizer hasn't scheduled any matches for this tournament yet. Check back later."}
+                ? "Get started by scheduling the first match. Choose teams, venue, and time."
+                : "No matches have been scheduled for this tournament yet. Check back later."}
             </p>
           </div>
           {isOrganizer && (
             <button
-              onClick={() => setShowMatchModal(true)}
-              className="mt-4 px-8 py-4 bg-brand text-black rounded-2xl font-black uppercase italic tracking-widest text-[11px] hover:bg-white transition-all transform hover:scale-[1.02] active:scale-[0.98] shadow-2xl shadow-brand/30 flex items-center gap-2"
+              onClick={() => { setMatchError(""); setShowMatchModal(true); }}
+              className="min-h-[44px] px-5 bg-brand text-black rounded-lg font-semibold text-sm hover:bg-brand-hover transition-colors flex items-center gap-2"
             >
-              <Plus size={16} /> Schedule First Match
+              <Plus size={16} /> Schedule first match
             </button>
           )}
         </div>
@@ -6425,6 +6713,9 @@ function MatchesSection({
           match={selectedMatchStats}
           balls={matchBalls}
           loading={loadingStats}
+          matchNumber={matchNumberMap.get(selectedMatchStats.id)}
+          teams={teams}
+          defaultOvers={defaultOvers}
           onClose={() => setSelectedMatchStats(null)}
         />
       )}
@@ -6442,342 +6733,378 @@ function MatchesSection({
       </AnimatePresence>
 
       {showPlayoffsModal && (
-        <div 
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-sm"
           onClick={() => setShowPlayoffsModal(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Auto-schedule matches"
         >
           <motion.div
-            initial={{ opacity: 0, scale: 0.9 }}
+            initial={{ opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
+            transition={{ duration: 0.15 }}
             onClick={(e) => e.stopPropagation()}
-            className="bg-bg-secondary border border-white/10 rounded-3xl p-8 w-full max-w-md shadow-2xl relative"
+            className="bg-bg-secondary border border-border-strong rounded-xl w-full max-w-md max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl"
           >
-            <button 
-              onClick={() => setShowPlayoffsModal(false)}
-              className="absolute top-6 right-6 p-2 bg-white/5 hover:bg-white/10 rounded-xl text-text-dim hover:text-white transition-all"
-            >
-              <X size={20} />
-            </button>
-            <h2 className="text-xl sm:text-2xl font-black uppercase mb-1 tracking-tighter text-white italic">
-              Auto-Generate Fixtures
-            </h2>
-            <p className="text-[10px] font-bold uppercase tracking-widest text-text-dim mb-6 leading-relaxed">
-              Instantly configure the tournament stage schedule.
-            </p>
-
-            {/* Tab Controller */}
-            <div className="flex bg-white/5 p-1 rounded-xl mb-6 border border-white/5">
+            <div className="shrink-0 flex items-start justify-between gap-2 px-5 py-4 border-b border-border-main">
+              <div>
+                <h2 className="text-lg font-bold text-text-primary">
+                  Auto-schedule matches
+                </h2>
+                <p className="text-xs text-text-secondary mt-0.5">
+                  Create a round-robin or playoff schedule
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={() => setGenerationMode("round-robin")}
-                className={`flex-1 py-2.5 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all text-center ${
-                  generationMode === "round-robin"
-                    ? "bg-purple-500 text-white shadow-lg shadow-purple-500/20"
-                    : "text-text-dim hover:text-white"
-                }`}
+                onClick={() => setShowPlayoffsModal(false)}
+                aria-label="Close modal"
+                className="min-w-[44px] min-h-[44px] -mr-2 -mt-1 flex items-center justify-center hover:bg-bg-elevated rounded-lg text-text-secondary hover:text-text-primary transition-colors shrink-0"
               >
-                🔄 Round Robin
-              </button>
-              <button
-                type="button"
-                onClick={() => setGenerationMode("playoffs")}
-                className={`flex-1 py-2.5 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all text-center ${
-                  generationMode === "playoffs"
-                    ? "bg-purple-500 text-white shadow-lg shadow-purple-500/20"
-                    : "text-text-dim hover:text-white"
-                }`}
-              >
-                🏆 Playoffs (Brackets)
+                <X size={20} />
               </button>
             </div>
 
-            {matchError && (
-              <div className="mb-4 p-3 bg-red-500/10 border border-red-500/20 text-red-500 rounded-xl text-xs font-bold uppercase tracking-widest text-center">
-                {matchError}
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+              <div className="flex bg-bg-main p-1 rounded-lg border border-border-main gap-1">
+                <button
+                  type="button"
+                  onClick={() => setGenerationMode("round-robin")}
+                  className={`flex-1 min-h-[40px] rounded-md text-xs font-semibold transition-colors ${
+                    generationMode === "round-robin"
+                      ? "bg-purple-500 text-white"
+                      : "text-text-secondary hover:text-text-primary"
+                  }`}
+                >
+                  Round robin
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGenerationMode("playoffs")}
+                  className={`flex-1 min-h-[40px] rounded-md text-xs font-semibold transition-colors ${
+                    generationMode === "playoffs"
+                      ? "bg-purple-500 text-white"
+                      : "text-text-secondary hover:text-text-primary"
+                  }`}
+                >
+                  Playoffs
+                </button>
               </div>
-            )}
-            
-            <div className="space-y-4">
+
+              {matchError && (
+                <div className="p-3 bg-red-500/10 border border-red-500/30 text-red-400 rounded-lg text-xs font-medium">
+                  {matchError}
+                </div>
+              )}
+
               {generationMode === "round-robin" ? (
-                <>
-                  <div className="space-y-2">
-                    <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                      Number of Round-Robin Teams
-                    </label>
+                <div className="space-y-2">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Number of round-robin teams
+                  </label>
+                  <div className="relative">
                     <select
                       value={roundRobinCount}
                       onChange={(e) => setRoundRobinCount(e.target.value)}
-                      className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand appearance-none"
+                      className="w-full min-h-[44px] pl-3.5 pr-10 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand appearance-none cursor-pointer"
                     >
                       <option value="all" className="bg-bg-secondary">
-                        All Registered Teams ({teams.length})
+                        All registered teams ({teams.length})
                       </option>
-                      <option value="3" className="bg-bg-secondary">
-                        Top 3 Teams (Leaderboard)
-                      </option>
-                      <option value="4" className="bg-bg-secondary">
-                        Top 4 Teams (Leaderboard)
-                      </option>
-                      <option value="5" className="bg-bg-secondary">
-                        Top 5 Teams (Leaderboard)
-                      </option>
-                      <option value="6" className="bg-bg-secondary">
-                        Top 6 Teams (Leaderboard)
-                      </option>
-                      <option value="8" className="bg-bg-secondary">
-                        Top 8 Teams (Leaderboard)
-                      </option>
+                      <option value="3" className="bg-bg-secondary">Top 3 teams (standings)</option>
+                      <option value="4" className="bg-bg-secondary">Top 4 teams (standings)</option>
+                      <option value="5" className="bg-bg-secondary">Top 5 teams (standings)</option>
+                      <option value="6" className="bg-bg-secondary">Top 6 teams (standings)</option>
+                      <option value="8" className="bg-bg-secondary">Top 8 teams (standings)</option>
                     </select>
+                    <ChevronDown
+                      size={16}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+                    />
                   </div>
-                  <p className="text-[9px] text-text-dim/80 font-bold uppercase leading-relaxed px-1">
-                    💡 Schedules matches so that every team in the tournament plays against every other team once. Duplicates are automatically skipped!
+                  <p className="text-xs text-text-secondary leading-relaxed">
+                    Every selected team plays every other team once. Existing pairings are skipped.
                   </p>
-                </>
+                </div>
               ) : (
-                <>
-                  <div className="space-y-2">
-                    <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                      Number of Qualified Teams
-                    </label>
+                <div className="space-y-2">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Number of qualified teams
+                  </label>
+                  <div className="relative">
                     <select
                       value={qualifiersCount}
                       onChange={(e) => setQualifiersCount(Number(e.target.value))}
-                      className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand appearance-none"
+                      className="w-full min-h-[44px] pl-3.5 pr-10 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand appearance-none cursor-pointer"
                     >
-                      <option value={2} className="bg-bg-secondary">
-                        Top 2 (Finale)
-                      </option>
-                      <option value={3} className="bg-bg-secondary">
-                        Top 3 (Eliminator & Finale later)
-                      </option>
-                      <option value={4} className="bg-bg-secondary">
-                        Top 4 (Semi Finals)
-                      </option>
-                      <option value={5} className="bg-bg-secondary">
-                        Top 5 (Eliminators)
-                      </option>
-                      <option value={8} className="bg-bg-secondary">
-                        Top 8 (Quarter Finals)
-                      </option>
+                      <option value={2} className="bg-bg-secondary">Top 2 (final)</option>
+                      <option value={3} className="bg-bg-secondary">Top 3 (eliminator and final)</option>
+                      <option value={4} className="bg-bg-secondary">Top 4 (semi-finals)</option>
+                      <option value={5} className="bg-bg-secondary">Top 5 (eliminators)</option>
+                      <option value={8} className="bg-bg-secondary">Top 8 (quarter-finals)</option>
                     </select>
+                    <ChevronDown
+                      size={16}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+                    />
                   </div>
-                  <p className="text-[9px] text-text-dim/80 font-bold uppercase leading-relaxed px-1">
-                    💡 Schedules knockout tournament bracket fixtures according to the current rankings on the standings leaderboard.
+                  <p className="text-xs text-text-secondary leading-relaxed">
+                    Schedules playoff matches based on the current standings.
                   </p>
-                </>
+                </div>
               )}
 
-              <div className="border-t border-white/5 pt-4 space-y-4">
-                <div className="text-[10px] font-black uppercase tracking-widest text-brand">
-                  Scheduling Options
+              <div className="border-t border-border-main pt-4 space-y-3">
+                <div className="text-xs font-semibold text-brand">
+                  Scheduling options
                 </div>
-                
-                <div className="space-y-2">
-                  <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                    Default Venue
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Default venue
                   </label>
                   <input
                     type="text"
                     value={autoVenue}
                     onChange={(e) => setAutoVenue(e.target.value)}
-                    placeholder="E.g., Ground A, Lord's Stadium"
-                    className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand text-xs"
+                    placeholder="e.g. Ground A"
+                    className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary placeholder:text-text-dim outline-none focus:border-brand"
                   />
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
-                  <div className="space-y-2">
-                    <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                      Start Date
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-text-secondary block">
+                      Start date
                     </label>
                     <input
                       type="date"
                       value={autoStartDate}
                       onChange={(e) => setAutoStartDate(e.target.value)}
-                      className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand text-xs appearance-none"
+                      className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand"
                     />
                   </div>
-                  <div className="space-y-2">
-                    <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                      Start Time
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-text-secondary block">
+                      Start time
                     </label>
                     <input
                       type="time"
                       value={autoTime}
                       onChange={(e) => setAutoTime(e.target.value)}
-                      className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand text-xs appearance-none"
+                      className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand"
                     />
                   </div>
                 </div>
 
-                <div className="space-y-2">
-                  <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                    Scheduling Spacing
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Spacing
                   </label>
-                  <select
-                    value={autoInterval}
-                    onChange={(e) => setAutoInterval(e.target.value)}
-                    className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand appearance-none text-xs"
-                  >
-                    <option value="0" className="bg-bg-secondary text-white">Same Day (Simultaneous)</option>
-                    <option value="1" className="bg-bg-secondary text-white">Consecutive Days (1 day apart)</option>
-                    <option value="2" className="bg-bg-secondary text-white">Every 2 Days</option>
-                    <option value="3" className="bg-bg-secondary text-white">Every 3 Days</option>
-                    <option value="7" className="bg-bg-secondary text-white">Weekly (7 days apart)</option>
-                  </select>
+                  <div className="relative">
+                    <select
+                      value={autoInterval}
+                      onChange={(e) => setAutoInterval(e.target.value)}
+                      className="w-full min-h-[44px] pl-3.5 pr-10 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand appearance-none cursor-pointer"
+                    >
+                      <option value="0" className="bg-bg-secondary text-white">Same day</option>
+                      <option value="1" className="bg-bg-secondary text-white">Every day (1 day apart)</option>
+                      <option value="2" className="bg-bg-secondary text-white">Every 2 days</option>
+                      <option value="3" className="bg-bg-secondary text-white">Every 3 days</option>
+                      <option value="7" className="bg-bg-secondary text-white">Weekly (7 days apart)</option>
+                    </select>
+                    <ChevronDown
+                      size={16}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+                    />
+                  </div>
                 </div>
               </div>
+            </div>
 
-              <div className="flex gap-4 pt-4">
-                <button
-                  type="button"
-                  onClick={() => setShowPlayoffsModal(false)}
-                  disabled={isGeneratingPlayoffs}
-                  className="flex-1 py-3 border border-white/10 rounded-xl font-bold uppercase text-[10px] tracking-widest text-white hover:bg-white/5 disabled:opacity-50 transition-colors"
-                >
-                  Cancel
-                </button>
-                <button
-                  onClick={handleGeneratePlayoffs}
-                  disabled={isGeneratingPlayoffs}
-                  className="flex-1 py-3 bg-purple-500 text-white rounded-xl font-bold uppercase text-[10px] tracking-widest shadow-lg shadow-purple-500/20 hover:bg-purple-400 disabled:opacity-50 transition-all flex items-center justify-center gap-2"
-                >
-                  {isGeneratingPlayoffs ? "Configuring..." : "Generate Schedule"}
-                </button>
-              </div>
+            <div className="shrink-0 flex gap-3 px-5 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-border-main bg-bg-secondary">
+              <button
+                type="button"
+                onClick={() => setShowPlayoffsModal(false)}
+                disabled={isGeneratingPlayoffs}
+                className="flex-1 min-h-[44px] border border-border-strong rounded-lg font-medium text-sm text-text-primary hover:bg-bg-elevated disabled:opacity-50 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleGeneratePlayoffs}
+                disabled={isGeneratingPlayoffs}
+                className="flex-1 min-h-[44px] bg-purple-500 text-white rounded-lg font-semibold text-sm hover:bg-purple-400 disabled:opacity-50 transition-colors"
+              >
+                {isGeneratingPlayoffs ? "Generating..." : "Generate"}
+              </button>
             </div>
           </motion.div>
         </div>
       )}
 
       {showMatchModal && (
-        <div 
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-sm"
           onClick={() => setShowMatchModal(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Schedule match"
         >
           <motion.div
-            initial={{ opacity: 0, scale: 0.9 }}
+            initial={{ opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
+            transition={{ duration: 0.15 }}
             onClick={(e) => e.stopPropagation()}
-            className="bg-bg-secondary border border-white/10 rounded-3xl p-8 w-full max-w-md shadow-2xl relative"
+            className="bg-bg-secondary border border-border-strong rounded-xl w-full max-w-md max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl"
           >
-            <button 
-              onClick={() => setShowMatchModal(false)}
-              className="absolute top-6 right-6 p-2 bg-white/5 hover:bg-white/10 rounded-xl text-text-dim hover:text-white transition-all"
-            >
-              <X size={20} />
-            </button>
-            <h2 className="text-xl sm:text-2xl font-black uppercase mb-6 tracking-tighter text-white italic">
-              Schedule Match
-            </h2>
-            {matchError && (
-              <div className="mb-4 p-3 bg-red-500/10 border border-red-500/20 text-red-500 rounded-xl text-xs font-bold uppercase tracking-widest text-center">
-                {matchError}
-              </div>
-            )}
-            <form onSubmit={handleCreateMatch} className="space-y-4">
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                  Team A
-                </label>
-                <select
-                  value={teamA}
-                  onChange={(e) => setTeamA(e.target.value)}
-                  className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand appearance-none"
-                  required
-                >
-                  <option value="" className="bg-bg-secondary">
-                    Select Team
-                  </option>
-                  {teams.map((t) => (
-                    <option key={t.id} value={t.id} className="bg-bg-secondary">
-                      {t.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                  Team B
-                </label>
-                <select
-                  value={teamB}
-                  onChange={(e) => setTeamB(e.target.value)}
-                  className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand appearance-none"
-                  required
-                >
-                  <option value="" className="bg-bg-secondary">
-                    Select Team
-                  </option>
-                  {teams.map((t) => (
-                    <option key={t.id} value={t.id} className="bg-bg-secondary">
-                      {t.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                  Total Overs
-                </label>
-                <input
-                  type="number"
-                  value={maxOvers}
-                  onChange={(e) => setMaxOvers(e.target.value)}
-                  className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand"
-                  placeholder="e.g. 20"
-                  required
-                  min="1"
-                  max="50"
-                />
-              </div>
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                  Venue
-                </label>
-                <input
-                  type="text"
-                  value={venue}
-                  onChange={(e) => setVenue(e.target.value)}
-                  className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand"
-                  placeholder="e.g. Lords Cricket Ground"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                    Date
+            <div className="shrink-0 flex items-center justify-between px-5 py-4 border-b border-border-main">
+              <h2 className="text-lg font-bold text-text-primary">
+                Schedule match
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowMatchModal(false)}
+                aria-label="Close modal"
+                className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center hover:bg-bg-elevated rounded-lg text-text-secondary hover:text-text-primary transition-colors"
+              >
+                <X size={20} />
+              </button>
+            </div>
+            <form onSubmit={handleCreateMatch} className="flex flex-col flex-1 min-h-0">
+              <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+                {matchError && (
+                  <div className="p-3 bg-red-500/10 border border-red-500/30 text-red-400 rounded-lg text-xs font-medium">
+                    {matchError}
+                  </div>
+                )}
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Team A
+                  </label>
+                  <div className="relative">
+                    <select
+                      value={teamA}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        setTeamA(value);
+                        if (value && value === teamB) setTeamB("");
+                        setMatchError("");
+                      }}
+                      className="w-full min-h-[44px] pl-3.5 pr-10 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand appearance-none cursor-pointer"
+                      required
+                    >
+                      <option value="" className="bg-bg-secondary">Select team</option>
+                      {teams
+                        .filter((t) => t.id !== teamB)
+                        .map((t) => (
+                          <option key={t.id} value={t.id} className="bg-bg-secondary">{t.name}</option>
+                        ))}
+                    </select>
+                    <ChevronDown
+                      size={16}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Team B
+                  </label>
+                  <div className="relative">
+                    <select
+                      value={teamB}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        setTeamB(value);
+                        if (value && value === teamA) setTeamA("");
+                        setMatchError("");
+                      }}
+                      className="w-full min-h-[44px] pl-3.5 pr-10 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand appearance-none cursor-pointer"
+                      required
+                    >
+                      <option value="" className="bg-bg-secondary">Select team</option>
+                      {teams
+                        .filter((t) => t.id !== teamA)
+                        .map((t) => (
+                          <option key={t.id} value={t.id} className="bg-bg-secondary">{t.name}</option>
+                        ))}
+                    </select>
+                    <ChevronDown
+                      size={16}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Total overs
                   </label>
                   <input
-                    type="date"
-                    value={matchDate}
-                    onChange={(e) => setMatchDate(e.target.value)}
-                    className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand"
+                    type="number"
+                    value={maxOvers}
+                    onChange={(e) => setMaxOvers(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand tabular-nums"
+                    placeholder="e.g. 20"
+                    required
+                    min="1"
+                    max="50"
                   />
                 </div>
-                <div className="space-y-2">
-                  <label className="text-[10px] font-bold uppercase tracking-widest text-text-dim px-2">
-                    Time
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Venue
                   </label>
                   <input
-                    type="time"
-                    value={matchTime}
-                    onChange={(e) => setMatchTime(e.target.value)}
-                    className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand"
+                    type="text"
+                    value={venue}
+                    onChange={(e) => setVenue(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary placeholder:text-text-dim outline-none focus:border-brand"
+                    placeholder="e.g. Lords Cricket Ground"
                   />
                 </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-text-secondary block">
+                      Date
+                    </label>
+                    <input
+                      type="date"
+                      value={matchDate}
+                      onChange={(e) => setMatchDate(e.target.value)}
+                      className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-text-secondary block">
+                      Time
+                    </label>
+                    <input
+                      type="time"
+                      value={matchTime}
+                      onChange={(e) => setMatchTime(e.target.value)}
+                      className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand"
+                    />
+                  </div>
+                </div>
               </div>
-              <div className="flex gap-4 pt-4">
+              <div className="shrink-0 flex gap-3 px-5 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-border-main bg-bg-secondary">
                 <button
                   type="button"
                   onClick={() => setShowMatchModal(false)}
-                  className="flex-1 py-3 border border-white/10 rounded-xl font-bold uppercase text-[10px] tracking-widest text-white hover:bg-white/5 transition-all"
+                  className="flex-1 min-h-[44px] border border-border-strong rounded-lg font-medium text-sm text-text-primary hover:bg-bg-elevated transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-3 bg-brand text-black rounded-xl font-bold uppercase text-[10px] tracking-widest hover:bg-white transition-all shadow-lg hover:shadow-brand/20 active:scale-[0.98]"
+                  disabled={!teamA || !teamB || teamA === teamB}
+                  className={`flex-1 min-h-[44px] rounded-lg font-semibold text-sm transition-colors ${
+                    !teamA || !teamB || teamA === teamB
+                      ? "bg-bg-surface text-text-dim cursor-not-allowed"
+                      : "bg-brand text-black hover:bg-brand-hover"
+                  }`}
                 >
                   Schedule
                 </button>
@@ -6789,29 +7116,40 @@ function MatchesSection({
 
       {/* Edit Completed Match Modal */}
       {editCompletedMatch && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit match score"
+        >
           <motion.div
-            initial={{ opacity: 0, scale: 0.9 }}
+            initial={{ opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
-            className="bg-bg-secondary border border-white/10 rounded-3xl p-8 w-full max-w-md shadow-2xl relative"
+            transition={{ duration: 0.15 }}
+            className="bg-bg-secondary border border-border-strong rounded-xl w-full max-w-md max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl"
           >
-            <button
-              onClick={() => setEditCompletedMatch(null)}
-              className="absolute top-6 right-6 p-2 bg-white/5 hover:bg-white/10 rounded-xl text-text-dim hover:text-white transition-all"
-            >
-              <X size={20} />
-            </button>
-            <h2 className="text-xl sm:text-2xl font-black uppercase mb-6 tracking-tighter text-white italic">
-              Edit Match Score
-            </h2>
+            <div className="shrink-0 flex items-center justify-between px-5 py-4 border-b border-border-main">
+              <h2 className="text-lg font-bold text-text-primary">
+                Edit match score
+              </h2>
+              <button
+                type="button"
+                onClick={() => setEditCompletedMatch(null)}
+                aria-label="Close modal"
+                className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center hover:bg-bg-elevated rounded-lg text-text-secondary hover:text-text-primary transition-colors"
+              >
+                <X size={20} />
+              </button>
+            </div>
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
                 setIsDeleting(true);
+                setMatchError("");
                 try {
                   const tA = editCompletedMatch.teamAId;
                   const tB = editCompletedMatch.teamBId;
-                  
+
                   const targetScore = {
                     teamA: {
                       runs: Number((e.target as any).teamARuns.value),
@@ -6824,7 +7162,7 @@ function MatchesSection({
                       overs: Number((e.target as any).teamBOvers.value),
                     }
                   };
-                  
+
                   let winnerId = null;
                   if (targetScore.teamA.runs > targetScore.teamB.runs) {
                     winnerId = tA;
@@ -6840,44 +7178,69 @@ function MatchesSection({
                   setEditCompletedMatch(null);
                 } catch (err) {
                   console.error(err);
-                  alert("Failed to update score");
+                  setMatchError("Failed to update score. Please try again.");
                 } finally {
                   setIsDeleting(false);
                 }
               }}
-              className="space-y-4"
+              className="flex flex-col flex-1 min-h-0"
             >
-              <div className="space-y-2">
-                <h3 className="text-[12px] font-black uppercase tracking-widest text-brand">{editCompletedMatch.teamAName}</h3>
-                <div className="grid grid-cols-3 gap-2">
-                  <input type="number" name="teamARuns" placeholder="Runs" defaultValue={editCompletedMatch.score.teamA.runs} required className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand" />
-                  <input type="number" name="teamAWickets" placeholder="Wickets" defaultValue={editCompletedMatch.score.teamA.wickets} required className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand" />
-                  <input type="number" step="0.1" name="teamAOvers" placeholder="Overs" defaultValue={editCompletedMatch.score.teamA.overs} required className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand" />
+              <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-5">
+                {matchError && (
+                  <div className="p-3 bg-red-500/10 border border-red-500/30 text-red-400 rounded-lg text-xs font-medium">
+                    {matchError}
+                  </div>
+                )}
+                <div className="space-y-2.5">
+                  <h3 className="text-sm font-semibold text-brand">{editCompletedMatch.teamAName}</h3>
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <label className="space-y-1">
+                      <span className="text-xs text-text-secondary">Runs</span>
+                      <input type="number" name="teamARuns" defaultValue={editCompletedMatch.score.teamA.runs} required className="w-full min-h-[44px] px-3 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand tabular-nums" />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs text-text-secondary">Wickets</span>
+                      <input type="number" name="teamAWickets" defaultValue={editCompletedMatch.score.teamA.wickets} required className="w-full min-h-[44px] px-3 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand tabular-nums" />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs text-text-secondary">Overs</span>
+                      <input type="number" step="0.1" name="teamAOvers" defaultValue={editCompletedMatch.score.teamA.overs} required className="w-full min-h-[44px] px-3 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand tabular-nums" />
+                    </label>
+                  </div>
+                </div>
+                <div className="space-y-2.5 pt-4 border-t border-border-main">
+                  <h3 className="text-sm font-semibold text-brand">{editCompletedMatch.teamBName}</h3>
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <label className="space-y-1">
+                      <span className="text-xs text-text-secondary">Runs</span>
+                      <input type="number" name="teamBRuns" defaultValue={editCompletedMatch.score.teamB.runs} required className="w-full min-h-[44px] px-3 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand tabular-nums" />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs text-text-secondary">Wickets</span>
+                      <input type="number" name="teamBWickets" defaultValue={editCompletedMatch.score.teamB.wickets} required className="w-full min-h-[44px] px-3 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand tabular-nums" />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs text-text-secondary">Overs</span>
+                      <input type="number" step="0.1" name="teamBOvers" defaultValue={editCompletedMatch.score.teamB.overs} required className="w-full min-h-[44px] px-3 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand tabular-nums" />
+                    </label>
+                  </div>
                 </div>
               </div>
-              <div className="space-y-2 pt-4 border-t border-white/5">
-                <h3 className="text-[12px] font-black uppercase tracking-widest text-brand">{editCompletedMatch.teamBName}</h3>
-                <div className="grid grid-cols-3 gap-2">
-                  <input type="number" name="teamBRuns" placeholder="Runs" defaultValue={editCompletedMatch.score.teamB.runs} required className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand" />
-                  <input type="number" name="teamBWickets" placeholder="Wickets" defaultValue={editCompletedMatch.score.teamB.wickets} required className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand" />
-                  <input type="number" step="0.1" name="teamBOvers" placeholder="Overs" defaultValue={editCompletedMatch.score.teamB.overs} required className="w-full px-4 py-3 bg-white/5 border border-white/10 rounded-xl text-white outline-none focus:ring-2 focus:ring-brand" />
-                </div>
-              </div>
-              
-              <div className="flex gap-4 pt-4 mt-8">
+
+              <div className="shrink-0 flex gap-3 px-5 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-border-main bg-bg-secondary">
                 <button
                   type="button"
                   onClick={() => setEditCompletedMatch(null)}
-                  className="flex-1 py-3 border border-white/10 rounded-xl font-bold uppercase text-[10px] tracking-widest text-white hover:bg-white/5 transition-all"
+                  className="flex-1 min-h-[44px] border border-border-strong rounded-lg font-medium text-sm text-text-primary hover:bg-bg-elevated transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={isDeleting}
-                  className="flex-1 py-3 bg-brand text-black rounded-xl font-bold uppercase text-[10px] tracking-widest hover:bg-white transition-all shadow-lg hover:shadow-brand/20 disabled:opacity-50"
+                  className="flex-1 min-h-[44px] bg-brand text-black rounded-lg font-semibold text-sm hover:bg-brand-hover disabled:opacity-50 transition-colors"
                 >
-                  Save Score
+                  {isDeleting ? "Saving..." : "Save score"}
                 </button>
               </div>
             </form>
@@ -6887,38 +7250,43 @@ function MatchesSection({
 
       {/* Delete Match Confirmation Modal */}
       {matchToDelete && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+        <div
+          className="fixed inset-0 bg-black/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 z-50"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete match"
+        >
           <motion.div
-            initial={{ opacity: 0, scale: 0.95 }}
+            initial={{ opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
-            className="bg-bg-secondary w-full max-w-sm rounded-[2rem] p-6 border border-white/10 shadow-2xl space-y-6"
+            transition={{ duration: 0.15 }}
+            className="bg-bg-secondary w-full max-w-sm max-h-[90dvh] overflow-y-auto rounded-xl p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] border border-border-strong shadow-2xl space-y-5"
           >
-            <div className="flex flex-col items-center text-center gap-4">
-              <div className="w-16 h-16 rounded-full bg-red-500/10 flex items-center justify-center text-red-500 mb-2">
-                <AlertTriangle size={32} />
+            <div className="flex flex-col items-center text-center gap-3">
+              <div className="w-14 h-14 rounded-full bg-red-500/10 flex items-center justify-center text-red-400">
+                <AlertTriangle size={28} />
               </div>
-              <h3 className="text-lg sm:text-xl font-black italic text-white uppercase tracking-tight">
-                Delete Match?
+              <h3 className="text-lg font-bold text-text-primary">
+                Delete match?
               </h3>
-              <p className="text-sm font-medium text-text-dim">
-                This action will permanently remove the match and all of its
-                ball-by-ball scoring data. This cannot be undone.
+              <p className="text-sm text-text-secondary leading-relaxed">
+                This action will permanently remove the match and all of its ball-by-ball scoring data. This cannot be undone.
               </p>
             </div>
-            <div className="flex gap-4">
+            <div className="flex gap-3">
               <button
                 onClick={() => setMatchToDelete(null)}
                 disabled={isDeleting}
-                className="flex-1 py-3 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl font-bold uppercase text-[10px] tracking-widest text-white disabled:opacity-50 transition-all"
+                className="flex-1 min-h-[44px] bg-bg-elevated hover:bg-border-strong border border-border-strong rounded-lg font-medium text-sm text-text-primary disabled:opacity-50 transition-colors"
               >
                 Cancel
               </button>
               <button
                 onClick={confirmDeleteMatch}
                 disabled={isDeleting}
-                className="flex-1 py-3 bg-red-500 hover:bg-red-400 text-black shadow-lg shadow-red-500/20 rounded-xl font-bold uppercase text-[10px] tracking-widest disabled:opacity-50 transition-all flex items-center justify-center gap-2"
+                className="flex-1 min-h-[44px] bg-red-500 hover:bg-red-600 text-white rounded-lg font-semibold text-sm disabled:opacity-50 transition-colors"
               >
-                {isDeleting ? "Deleting..." : "Delete It"}
+                {isDeleting ? "Deleting..." : "Delete"}
               </button>
             </div>
           </motion.div>
@@ -7030,100 +7398,80 @@ function TournamentAnalyticsSection({ teams }: { teams: any[] }) {
   ];
 
   return (
-    <div className="space-y-12 animate-in fade-in slide-in-from-bottom-4 duration-500">
-      <div className="text-center">
-        <Award size={48} className="mx-auto text-brand mb-4" />
-        <h2 className="text-[20px] leading-[24px] sm:text-3xl font-black uppercase italic text-white tracking-tighter">
-          Tournament Awards
-        </h2>
-        <p className="text-[10px] font-bold uppercase tracking-widest text-text-dim">
-          Top Performers
-        </p>
+    <div className="space-y-6 sm:space-y-8">
+      <div className="flex flex-col sm:flex-row sm:items-center gap-3 pb-2 border-b border-border-subtle">
+        <div className="w-10 h-10 rounded-xl bg-brand/10 border border-brand/20 flex items-center justify-center shrink-0">
+          <Award size={20} className="text-brand" aria-hidden="true" />
+        </div>
+        <div className="min-w-0">
+          <h2 className="text-xl sm:text-2xl font-semibold text-text-primary tracking-tight">
+            Tournament awards
+          </h2>
+          <p className="text-sm text-text-secondary">
+            Top performers and head-to-head comparison
+          </p>
+        </div>
       </div>
 
-      <div className="flex flex-col gap-4 sm:gap-6 lg:gap-8">
-        <div className="bg-bg-secondary border border-yellow-500/30 rounded-[2rem] p-6 shadow-xl relative overflow-hidden group">
-          <div className="absolute top-0 right-0 w-32 h-32 bg-yellow-500/10 blur-3xl -mr-16 -mt-16 group-hover:bg-yellow-500/20 transition-all rounded-full" />
-          <h3 className="text-base font-black uppercase italic text-yellow-500 mb-6 flex items-center gap-2">
-            <Star size={20} /> Player of the Tournament
+      <div className="flex flex-col gap-5 sm:gap-6">
+        <div className="bg-bg-secondary border border-border-subtle rounded-2xl p-4 sm:p-6">
+          <h3 className="text-base font-semibold text-brand mb-4 flex items-center gap-2">
+            <Star size={18} aria-hidden="true" /> Player of the tournament
           </h3>
-          <div className="space-y-3 relative z-10">
+          <div className="space-y-2.5">
             {playerOfTournament.map((p, i) => (
               <div
-                key={i}
-                className={`flex items-center justify-between p-3 rounded-xl transition-all relative overflow-hidden ${
+                key={p.id || i}
+                className={`flex items-center justify-between gap-3 p-3 rounded-xl border transition-colors ${
                   i === 0
-                    ? "bg-gradient-to-r from-yellow-500/15 via-yellow-500/5 to-transparent border border-yellow-500/30 shadow-[0_0_20px_rgba(234,179,8,0.05)] hover:from-yellow-500/20 active:scale-[0.99]"
-                    : "bg-white/5 hover:bg-white/10"
+                    ? "bg-brand/10 border-brand/30"
+                    : "bg-bg-elevated/60 border-border-subtle hover:border-border-strong"
                 }`}
               >
-                <div className="flex items-center gap-3">
-                  <div className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-black italic ${
-                    i === 0 ? "bg-yellow-500 text-black shadow-lg shadow-yellow-500/20" : "bg-yellow-500/20 text-yellow-500"
-                  }`}>
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-semibold tabular-nums shrink-0 ${
+                      i === 0
+                        ? "bg-brand text-black"
+                        : "bg-brand/15 text-brand"
+                    }`}
+                  >
                     {i + 1}
                   </div>
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap animate-in fade-in duration-300">
-                      <div className="font-bold text-white text-xs sm:text-sm">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-semibold text-text-primary text-sm truncate">
                         {p.name || "Unknown Player"}
-                      </div>
+                      </span>
                       {i === 0 && (
-                        <motion.span
-                          animate={{
-                            scale: [1, 1.04, 1],
-                            boxShadow: [
-                              "0 10px 15px -3px rgba(234, 179, 8, 0.2)",
-                              "0 10px 25px -3px rgba(234, 179, 8, 0.5)",
-                              "0 10px 15px -3px rgba(234, 179, 8, 0.2)"
-                            ]
-                          }}
-                          transition={{
-                            duration: 2.5,
-                            repeat: Infinity,
-                            ease: "easeInOut"
-                          }}
-                          className="flex items-center gap-1 px-2.5 py-1 rounded-full text-[8px] font-black uppercase tracking-wider bg-yellow-500 text-black border border-yellow-400/50 shadow-lg shadow-yellow-500/30 relative overflow-hidden"
-                        >
-                          <motion.div
-                            animate={{
-                              x: ["-100%", "200%"]
-                            }}
-                            transition={{
-                              duration: 3,
-                              repeat: Infinity,
-                              ease: "easeInOut",
-                              repeatDelay: 1
-                            }}
-                            className="absolute inset-0 bg-gradient-to-r from-transparent via-white/40 to-transparent -skew-x-12"
-                          />
-                          <span className="relative z-10 flex items-center gap-1">
-                            👑 Tournament MVP
-                          </span>
-                        </motion.span>
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-brand text-black shrink-0">
+                          MVP
+                        </span>
                       )}
                     </div>
-                    <div className="text-[9px] uppercase tracking-widest text-text-dim flex items-center gap-1.5 flex-wrap">
-                      <span>{p.teamName}</span>
+                    <div className="text-xs text-text-secondary flex items-center gap-1.5 flex-wrap mt-0.5">
+                      <span className="truncate">{p.teamName}</span>
                       {i === 0 && (
                         <>
-                          <span className="text-white/20">•</span>
-                          <span className="text-yellow-500/80 font-mono text-[8.5px] tracking-normal uppercase">
-                            Runs ({p.totalRuns || 0}) + Wickets ({p.totalWickets || 0}) × 25
+                          <span className="text-text-muted" aria-hidden="true">·</span>
+                          <span className="text-text-dim tabular-nums">
+                            {pluralize(p.totalRuns || 0, "run")} + {pluralize(p.totalWickets || 0, "wkt")} × 25
                           </span>
                         </>
                       )}
                     </div>
                   </div>
                 </div>
-                <div className="text-lg sm:text-xl font-black italic text-yellow-500">
-                  <span className="text-[10px] text-text-dim mr-2 font-black italic">PTS</span>
-                  {((p.totalRuns || 0) + (p.totalWickets || 0) * 25).toFixed(0)}
+                <div className="text-right shrink-0">
+                  <div className="text-base sm:text-lg font-semibold text-brand tabular-nums leading-tight">
+                    {((p.totalRuns || 0) + (p.totalWickets || 0) * 25).toFixed(0)}
+                  </div>
+                  <div className="text-xs text-text-dim leading-tight">pts</div>
                 </div>
               </div>
             ))}
             {playerOfTournament.length === 0 && (
-              <div className="text-center text-text-dim py-4 text-xs">
+              <div className="text-center text-text-secondary py-6 text-sm">
                 No data yet
               </div>
             )}
@@ -7131,19 +7479,24 @@ function TournamentAnalyticsSection({ teams }: { teams: any[] }) {
         </div>
 
         {/* Radar Chart Player Comparison Card */}
-        <div className="bg-bg-secondary border border-white/5 rounded-[2rem] p-6 lg:p-8 shadow-xl flex flex-col gap-6">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-white/5 pb-6">
-            <div>
-              <h3 className="text-base font-black uppercase italic text-brand tracking-tighter flex items-center gap-2">
-                <Target size={22} className="text-brand" /> Player Tactics Comparison
+        <div className="bg-bg-secondary border border-border-subtle rounded-2xl p-4 sm:p-6 flex flex-col gap-5">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border-subtle pb-4">
+            <div className="min-w-0">
+              <h3 className="text-base font-semibold text-text-primary flex items-center gap-2">
+                <Target size={18} className="text-brand shrink-0" aria-hidden="true" /> Player comparison
               </h3>
-              <p className="text-[9px] font-bold uppercase tracking-widest text-text-dim">
-                Side-by-side performance radar map (Max 4 players)
+              <p className="text-xs text-text-secondary mt-0.5">
+                Side-by-side performance radar (up to 4 players)
               </p>
             </div>
             {allPlayers.length > 0 && (
-              <div className="relative w-full md:w-72">
+              <div className="relative w-full md:w-72 shrink-0">
+                <label htmlFor="compare-player-select" className="sr-only">
+                  Add player to compare
+                </label>
                 <select
+                  id="compare-player-select"
+                  defaultValue=""
                   onChange={(e) => {
                     const id = e.target.value;
                     if (id) {
@@ -7151,9 +7504,9 @@ function TournamentAnalyticsSection({ teams }: { teams: any[] }) {
                       e.target.value = "";
                     }
                   }}
-                  className="w-full bg-[#1A1A1A] border border-white/10 rounded-xl px-4 py-3 text-xs text-white uppercase italic font-bold outline-none focus:ring-2 focus:ring-brand cursor-pointer"
+                  className="w-full min-h-[44px] appearance-none bg-bg-elevated border border-border-strong rounded-xl pl-3.5 pr-10 text-sm text-text-primary outline-none focus:border-brand focus:ring-1 focus:ring-brand cursor-pointer"
                 >
-                  <option value="">+ Add player to compare...</option>
+                  <option value="">Add player to compare...</option>
                   {allPlayers
                     .filter((p) => !selectedPlayerIds.includes(p.id))
                     .map((p) => (
@@ -7162,175 +7515,113 @@ function TournamentAnalyticsSection({ teams }: { teams: any[] }) {
                       </option>
                     ))}
                 </select>
+                <ChevronDown
+                  size={16}
+                  className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary"
+                  aria-hidden="true"
+                />
               </div>
             )}
           </div>
 
           {/* Selected Players list */}
-          <div className="flex flex-wrap gap-3">
+          <div className="flex flex-wrap gap-2.5">
             {selectedPlayers.map((p, idx) => (
               <div
                 key={p.id}
-                className="flex items-center gap-3 bg-white/5 hover:bg-white/10 p-2.5 rounded-2xl border transition-all"
-                style={{ borderColor: `${COMPARE_COLORS[idx % COMPARE_COLORS.length]}30` }}
+                className="flex items-center gap-2.5 bg-bg-elevated px-3 py-2 rounded-xl border min-w-0 max-w-full"
+                style={{ borderColor: `${COMPARE_COLORS[idx % COMPARE_COLORS.length]}40` }}
               >
                 <div
-                  className="w-3.5 h-3.5 rounded-full ring-2 ring-white/15"
+                  className="w-3 h-3 rounded-full shrink-0"
                   style={{ backgroundColor: COMPARE_COLORS[idx % COMPARE_COLORS.length] }}
+                  aria-hidden="true"
                 />
-                <div className="text-[10px] font-black uppercase tracking-tight text-white leading-none">
-                  {p.name}
-                  <span className="text-[8px] font-bold text-text-dim lowercase tracking-wide block leading-none mt-0.5">
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-text-primary leading-tight truncate">
+                    {p.name}
+                  </div>
+                  <div className="text-xs text-text-secondary leading-tight truncate">
                     {p.teamName}
-                  </span>
+                  </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => handleAddPlayerCompare(p.id)}
-                  className="ml-1 p-1 hover:bg-white/10 rounded-full text-text-dim hover:text-white transition-all flex items-center justify-center"
-                  title="Remove"
+                  aria-label={`Remove ${p.name} from comparison`}
+                  className="ml-0.5 min-w-[28px] min-h-[28px] hover:bg-white/10 rounded-full text-text-secondary hover:text-text-primary transition-colors flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
                 >
-                  <X size={12} />
+                  <X size={14} aria-hidden="true" />
                 </button>
               </div>
             ))}
             {selectedPlayers.length === 0 && (
-              <p className="text-[10px] font-bold italic uppercase tracking-wider text-text-dim/40 py-2">
-                Select players from the dropdown above to begin comparison...
+              <p className="text-sm text-text-secondary py-1">
+                Select players from the dropdown above to compare their stats.
               </p>
             )}
           </div>
 
           {selectedPlayers.length > 0 ? (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
               {/* Radar Chart Visual */}
-              <div className="lg:col-span-7 h-[340px] w-full flex items-center justify-center relative bg-white/[0.01] border border-white/5 rounded-3xl p-4">
-                <ResponsiveContainer width="100%" height="100%">
-                  <RadarChart cx="50%" cy="50%" outerRadius="80%" data={radarChartData}>
-                    <PolarGrid stroke="rgba(255, 255, 255, 0.08)" />
-                    <PolarAngleAxis
-                      dataKey="subject"
-                      tick={{ fill: "rgba(255, 255, 255, 0.6)", fontSize: 9, fontWeight: "900", letterSpacing: "0.08em" }}
-                    />
-                    <PolarRadiusAxis
-                      angle={30}
-                      domain={[0, 100]}
-                      tick={{ fill: "rgba(255, 255, 255, 0.2)", fontSize: 8 }}
-                      stroke="rgba(255, 255, 255, 0.02)"
-                    />
-                    {selectedPlayers.map((p, idx) => (
-                      <Radar
-                        key={p.id}
-                        name={p.name}
-                        dataKey={`player_${idx}`}
-                        stroke={COMPARE_COLORS[idx % COMPARE_COLORS.length]}
-                        fill={COMPARE_COLORS[idx % COMPARE_COLORS.length]}
-                        fillOpacity={0.25}
-                      />
-                    ))}
-                    <RechartsTooltip
-                      content={({ active, payload }: any) => {
-                        if (active && payload && payload.length) {
-                          return (
-                            <div className="bg-[#1A1A1A] border border-white/10 rounded-2xl p-4 shadow-2xl space-y-2">
-                              <p className="text-[10px] font-black uppercase text-text-dim tracking-widest border-b border-white/5 pb-1 mb-2">
-                                Comparative Stats
-                              </p>
-                              <div className="space-y-1.5">
-                                {payload.map((entry: any, i: number) => {
-                                  const pIdx = parseInt(entry.dataKey.split("_")[1]);
-                                  const player = selectedPlayers[pIdx];
-                                  if (!player) return null;
-
-                                  let originalVal = "";
-                                  if (entry.payload.subject === "Strike Rate") originalVal = `${player.strikeRate || 0} SR`;
-                                  else if (entry.payload.subject === "Batting Avg") originalVal = `${player.battingAverage || 0} AVG`;
-                                  else if (entry.payload.subject === "Total Runs") originalVal = `${player.totalRuns || 0} Runs`;
-                                  else if (entry.payload.subject === "Econ Rating") originalVal = player.economyRate ? `${player.economyRate} Econ` : "N/A";
-                                  else if (entry.payload.subject === "Wickets") originalVal = `${player.totalWickets || 0} Wkts`;
-
-                                  return (
-                                    <div key={i} className="flex items-center justify-between gap-6">
-                                      <div className="flex items-center gap-1.5">
-                                        <div
-                                          className="w-2.5 h-2.5 rounded-full"
-                                          style={{ backgroundColor: COMPARE_COLORS[pIdx % COMPARE_COLORS.length] }}
-                                        />
-                                        <span className="text-[11px] font-bold text-white uppercase">{player.name}</span>
-                                      </div>
-                                      <span className="text-[11px] font-mono font-black text-brand uppercase tracking-tighter">
-                                        {originalVal} ({entry.value.toFixed(0)}%)
-                                      </span>
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          );
-                        }
-                        return null;
-                      }}
-                    />
-                  </RadarChart>
-                </ResponsiveContainer>
-              </div>
+              <Suspense fallback={<Loading label="Loading comparison chart..." />}>
+                <PlayerComparisonRadar
+                  radarChartData={radarChartData}
+                  selectedPlayers={selectedPlayers}
+                  colors={COMPARE_COLORS}
+                />
+              </Suspense>
 
               {/* Stats Table / Comparison Details */}
-              <div className="lg:col-span-5 space-y-4">
-                <div className="text-[10px] font-black uppercase tracking-widest text-text-dim">
-                  Head-To-Head Stats Detail
+              <div className="lg:col-span-5 space-y-3 min-w-0">
+                <div className="text-sm font-semibold text-text-secondary">
+                  Head-to-head stats
                 </div>
-                <div className="space-y-3">
+                <div className="space-y-2.5">
                   {selectedPlayers.map((p, idx) => (
                     <div
                       key={p.id}
-                      className="bg-white/[0.02] border border-white/5 rounded-2xl p-4 space-y-2.5 hover:border-white/10 transition-all"
+                      className="bg-bg-elevated/60 border border-border-subtle rounded-xl p-3.5 space-y-3"
                     >
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
+                      <div className="flex items-center justify-between gap-2 min-w-0">
+                        <div className="flex items-center gap-2 min-w-0">
                           <div
-                            className="w-3 h-3 rounded-full"
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
                             style={{ backgroundColor: COMPARE_COLORS[idx % COMPARE_COLORS.length] }}
+                            aria-hidden="true"
                           />
-                          <span className="text-xs font-black uppercase italic text-white tracking-tight">
+                          <span className="text-sm font-semibold text-text-primary truncate">
                             {p.name}
                           </span>
                         </div>
-                        <span className="text-[9px] font-bold uppercase tracking-widest text-text-dim bg-white/5 px-2 py-0.5 rounded-md">
+                        <span className="text-xs text-text-secondary bg-bg-secondary border border-border-subtle px-2 py-0.5 rounded-md truncate max-w-[45%]">
                           {p.teamName}
                         </span>
                       </div>
 
-                      <div className="grid grid-cols-4 gap-2 text-center">
-                        <div className="bg-white/[0.01] border border-white/[0.03] p-2 rounded-xl">
-                          <div className="text-[8px] font-bold uppercase text-text-dim tracking-wider leading-none">
-                            Runs
-                          </div>
-                          <div className="text-sm font-black italic text-white mt-1">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+                        <div className="bg-bg-secondary border border-border-subtle p-2 rounded-lg">
+                          <div className="text-xs text-text-dim">Runs</div>
+                          <div className="text-sm font-semibold text-text-primary tabular-nums mt-0.5">
                             {p.totalRuns || 0}
                           </div>
                         </div>
-                        <div className="bg-white/[0.01] border border-white/[0.03] p-2 rounded-xl">
-                          <div className="text-[8px] font-bold uppercase text-text-dim tracking-wider leading-none">
-                            Avg
-                          </div>
-                          <div className="text-sm font-black italic text-white mt-1">
+                        <div className="bg-bg-secondary border border-border-subtle p-2 rounded-lg">
+                          <div className="text-xs text-text-dim">Avg</div>
+                          <div className="text-sm font-semibold text-text-primary tabular-nums mt-0.5">
                             {(p.battingAverage || 0).toFixed(1)}
                           </div>
                         </div>
-                        <div className="bg-white/[0.01] border border-white/[0.03] p-2 rounded-xl">
-                          <div className="text-[8px] font-bold uppercase text-text-dim tracking-wider leading-none">
-                            Wkts
-                          </div>
-                          <div className="text-sm font-black italic text-white mt-1">
+                        <div className="bg-bg-secondary border border-border-subtle p-2 rounded-lg">
+                          <div className="text-xs text-text-dim">Wkts</div>
+                          <div className="text-sm font-semibold text-text-primary tabular-nums mt-0.5">
                             {p.totalWickets || 0}
                           </div>
                         </div>
-                        <div className="bg-white/[0.01] border border-white/[0.03] p-2 rounded-xl">
-                          <div className="text-[8px] font-bold uppercase text-text-dim tracking-wider leading-none">
-                            Econ
-                          </div>
-                          <div className="text-sm font-black italic text-white mt-1">
+                        <div className="bg-bg-secondary border border-border-subtle p-2 rounded-lg">
+                          <div className="text-xs text-text-dim">Econ</div>
+                          <div className="text-sm font-semibold text-text-primary tabular-nums mt-0.5">
                             {p.economyRate ? p.economyRate.toFixed(1) : "N/A"}
                           </div>
                         </div>
@@ -7341,163 +7632,164 @@ function TournamentAnalyticsSection({ teams }: { teams: any[] }) {
               </div>
             </div>
           ) : (
-            <div className="text-center py-12 bg-white/[0.01] border border-dashed border-white/5 rounded-3xl">
-              <p className="text-[10px] font-bold uppercase tracking-widest text-text-dim">
-                Please add players to build the radar map
+            <div className="text-center py-10 bg-bg-elevated/40 border border-dashed border-border-strong rounded-xl">
+              <p className="text-sm text-text-secondary">
+                Add players to view the comparison chart
               </p>
             </div>
           )}
         </div>
 
-        <div className="bg-bg-secondary border border-orange-500/30 rounded-[2rem] p-6 shadow-xl relative overflow-hidden group">
-          <div className="absolute top-0 right-0 w-32 h-32 bg-orange-500/10 blur-3xl -mr-16 -mt-16 group-hover:bg-orange-500/20 transition-all rounded-full" />
-          <h3 className="text-base font-black uppercase italic text-orange-500 mb-6 flex items-center gap-2">
-            <Trophy size={20} /> Most Runs
-          </h3>
-          <div className="space-y-3 relative z-10">
-            {orangeCap.map((p, i) => (
-              <div
-                key={i}
-                className="flex items-center justify-between p-3 bg-white/5 rounded-xl hover:bg-white/10 transition-colors"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="w-6 h-6 rounded-full bg-orange-500/20 text-orange-500 flex items-center justify-center text-[10px] font-black italic">
-                    {i + 1}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 sm:gap-6">
+          <div className="bg-bg-secondary border border-border-subtle rounded-2xl p-4 sm:p-6">
+            <h3 className="text-base font-semibold text-orange-400 mb-4 flex items-center gap-2">
+              <Trophy size={18} aria-hidden="true" /> Most runs
+            </h3>
+            <div className="space-y-2.5">
+              {orangeCap.map((p, i) => (
+                <div
+                  key={p.id || i}
+                  className="flex items-center justify-between gap-3 p-3 bg-bg-elevated/60 border border-border-subtle rounded-xl"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-7 h-7 rounded-full bg-orange-500/15 text-orange-400 flex items-center justify-center text-xs font-semibold tabular-nums shrink-0">
+                      {i + 1}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-medium text-text-primary text-sm truncate">
+                        {p.name || "Unknown Player"}
+                      </div>
+                      <div className="text-xs text-text-secondary truncate">
+                        {p.teamName}
+                      </div>
+                    </div>
                   </div>
-                  <div>
-                    <div className="font-bold text-white text-xs sm:text-sm">
-                      {p.name || "Unknown Player"}
+                  <div className="text-right shrink-0">
+                    <div className="text-base font-semibold text-orange-400 tabular-nums leading-tight">
+                      {p.totalRuns || 0}
                     </div>
-                    <div className="text-[9px] uppercase tracking-widest text-text-dim">
-                      {p.teamName}
-                    </div>
+                    <div className="text-xs text-text-dim leading-tight">runs</div>
                   </div>
                 </div>
-                <div className="text-lg sm:text-xl font-black italic text-orange-500">
-                  {p.totalRuns || 0}{" "}
-                  <span className="text-[10px] text-text-dim">RUNS</span>
+              ))}
+              {orangeCap.length === 0 && (
+                <div className="text-center text-text-secondary py-6 text-sm">
+                  No data yet
                 </div>
-              </div>
-            ))}
-            {orangeCap.length === 0 && (
-              <div className="text-center text-text-dim py-4 text-xs">
-                No data yet
-              </div>
-            )}
+              )}
+            </div>
           </div>
-        </div>
 
-        <div className="bg-bg-secondary border border-purple-500/30 rounded-[2rem] p-6 shadow-xl relative overflow-hidden group">
-          <div className="absolute top-0 right-0 w-32 h-32 bg-purple-500/10 blur-3xl -mr-16 -mt-16 group-hover:bg-purple-500/20 transition-all rounded-full" />
-          <h3 className="text-base font-black uppercase italic text-purple-500 mb-6 flex items-center gap-2">
-            <Medal size={20} /> Most Wickets
-          </h3>
-          <div className="space-y-3 relative z-10">
-            {purpleCap.map((p, i) => (
-              <div
-                key={i}
-                className="flex items-center justify-between p-3 bg-white/5 rounded-xl hover:bg-white/10 transition-colors"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="w-6 h-6 rounded-full bg-purple-500/20 text-purple-500 flex items-center justify-center text-[10px] font-black italic">
-                    {i + 1}
+          <div className="bg-bg-secondary border border-border-subtle rounded-2xl p-4 sm:p-6">
+            <h3 className="text-base font-semibold text-purple-400 mb-4 flex items-center gap-2">
+              <Medal size={18} aria-hidden="true" /> Most wickets
+            </h3>
+            <div className="space-y-2.5">
+              {purpleCap.map((p, i) => (
+                <div
+                  key={p.id || i}
+                  className="flex items-center justify-between gap-3 p-3 bg-bg-elevated/60 border border-border-subtle rounded-xl"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-7 h-7 rounded-full bg-purple-500/15 text-purple-400 flex items-center justify-center text-xs font-semibold tabular-nums shrink-0">
+                      {i + 1}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-medium text-text-primary text-sm truncate">
+                        {p.name || "Unknown Player"}
+                      </div>
+                      <div className="text-xs text-text-secondary truncate">
+                        {p.teamName}
+                      </div>
+                    </div>
                   </div>
-                  <div>
-                    <div className="font-bold text-white text-xs sm:text-sm">
-                      {p.name || "Unknown Player"}
+                  <div className="text-right shrink-0">
+                    <div className="text-base font-semibold text-purple-400 tabular-nums leading-tight">
+                      {p.totalWickets || 0}
                     </div>
-                    <div className="text-[9px] uppercase tracking-widest text-text-dim">
-                      {p.teamName}
-                    </div>
+                    <div className="text-xs text-text-dim leading-tight">wkts</div>
                   </div>
                 </div>
-                <div className="text-lg sm:text-xl font-black italic text-purple-500">
-                  {p.totalWickets || 0}{" "}
-                  <span className="text-[10px] text-text-dim">WKTS</span>
+              ))}
+              {purpleCap.length === 0 && (
+                <div className="text-center text-text-secondary py-6 text-sm">
+                  No data yet
                 </div>
-              </div>
-            ))}
-            {purpleCap.length === 0 && (
-              <div className="text-center text-text-dim py-4 text-xs">
-                No data yet
-              </div>
-            )}
+              )}
+            </div>
           </div>
-        </div>
 
-        <div className="bg-bg-secondary border border-blue-500/30 rounded-[2rem] p-6 shadow-xl relative overflow-hidden group">
-          <div className="absolute top-0 right-0 w-32 h-32 bg-blue-500/10 blur-3xl -mr-16 -mt-16 group-hover:bg-blue-500/20 transition-all rounded-full" />
-          <h3 className="text-base font-black uppercase italic text-blue-500 mb-6 flex items-center gap-2">
-            <Activity size={20} /> Highest Strike Rate
-          </h3>
-          <div className="space-y-3 relative z-10">
-            {highestStrikeRate.map((p, i) => (
-              <div
-                key={i}
-                className="flex items-center justify-between p-3 bg-white/5 rounded-xl hover:bg-white/10 transition-colors"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="w-6 h-6 rounded-full bg-blue-500/20 text-blue-500 flex items-center justify-center text-[10px] font-black italic">
-                    {i + 1}
+          <div className="bg-bg-secondary border border-border-subtle rounded-2xl p-4 sm:p-6">
+            <h3 className="text-base font-semibold text-blue-400 mb-4 flex items-center gap-2">
+              <Activity size={18} aria-hidden="true" /> Highest strike rate
+            </h3>
+            <div className="space-y-2.5">
+              {highestStrikeRate.map((p, i) => (
+                <div
+                  key={p.id || i}
+                  className="flex items-center justify-between gap-3 p-3 bg-bg-elevated/60 border border-border-subtle rounded-xl"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-7 h-7 rounded-full bg-blue-500/15 text-blue-400 flex items-center justify-center text-xs font-semibold tabular-nums shrink-0">
+                      {i + 1}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-medium text-text-primary text-sm truncate">
+                        {p.name || "Unknown Player"}
+                      </div>
+                      <div className="text-xs text-text-secondary tabular-nums truncate">
+                        {pluralize(p.totalRuns || 0, "run")} / {pluralize(p.totalBallsFaced || 0, "ball")}
+                      </div>
+                    </div>
                   </div>
-                  <div>
-                    <div className="font-bold text-white text-xs sm:text-sm">
-                      {p.name || "Unknown Player"}
-                    </div>
-                    <div className="text-[8px] uppercase tracking-widest text-text-dim">
-                      {p.totalRuns || 0} runs / {p.totalBallsFaced || 0} balls
-                    </div>
+                  <div className="text-base font-semibold text-blue-400 tabular-nums shrink-0">
+                    {p.strikeRate || 0}
                   </div>
                 </div>
-                <div className="text-lg font-black italic text-blue-500">
-                  {p.strikeRate || 0}
+              ))}
+              {highestStrikeRate.length === 0 && (
+                <div className="text-center text-text-secondary py-6 text-sm">
+                  Minimum 10 balls faced
                 </div>
-              </div>
-            ))}
-            {highestStrikeRate.length === 0 && (
-              <div className="text-center text-text-dim py-4 text-xs">
-                Min 10 balls faced
-              </div>
-            )}
+              )}
+            </div>
           </div>
-        </div>
 
-        <div className="bg-bg-secondary border border-green-500/30 rounded-[2rem] p-6 shadow-xl relative overflow-hidden group">
-          <div className="absolute top-0 right-0 w-32 h-32 bg-green-500/10 blur-3xl -mr-16 -mt-16 group-hover:bg-green-500/20 transition-all rounded-full" />
-          <h3 className="text-base font-black uppercase italic text-green-500 mb-6 flex items-center gap-2">
-            <Target size={20} /> Best Economy Rate
-          </h3>
-          <div className="space-y-3 relative z-10">
-            {bestEconomy.map((p, i) => (
-              <div
-                key={i}
-                className="flex items-center justify-between p-3 bg-white/5 rounded-xl hover:bg-white/10 transition-colors"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="w-6 h-6 rounded-full bg-green-500/20 text-green-500 flex items-center justify-center text-[10px] font-black italic">
-                    {i + 1}
+          <div className="bg-bg-secondary border border-border-subtle rounded-2xl p-4 sm:p-6">
+            <h3 className="text-base font-semibold text-emerald-400 mb-4 flex items-center gap-2">
+              <Target size={18} aria-hidden="true" /> Best economy rate
+            </h3>
+            <div className="space-y-2.5">
+              {bestEconomy.map((p, i) => (
+                <div
+                  key={p.id || i}
+                  className="flex items-center justify-between gap-3 p-3 bg-bg-elevated/60 border border-border-subtle rounded-xl"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-7 h-7 rounded-full bg-emerald-500/15 text-emerald-400 flex items-center justify-center text-xs font-semibold tabular-nums shrink-0">
+                      {i + 1}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-medium text-text-primary text-sm truncate">
+                        {p.name || "Unknown Player"}
+                      </div>
+                      <div className="text-xs text-text-secondary tabular-nums truncate">
+                        {pluralize(p.totalRunsConceded || 0, "run")} /{" "}
+                        {formatOversLabel(`${Math.floor((p.totalBallsBowled || 0) / 6)}.${(p.totalBallsBowled || 0) % 6}`)}
+                      </div>
+                    </div>
                   </div>
-                  <div>
-                    <div className="font-bold text-white text-xs sm:text-sm">
-                      {p.name || "Unknown Player"}
-                    </div>
-                    <div className="text-[8px] uppercase tracking-widest text-text-dim">
-                      {p.totalRunsConceded || 0} runs /{" "}
-                      {Math.floor((p.totalBallsBowled || 0) / 6)}.
-                      {(p.totalBallsBowled || 0) % 6} overs
-                    </div>
+                  <div className="text-base font-semibold text-emerald-400 tabular-nums shrink-0">
+                    {p.economyRate || 0}
                   </div>
                 </div>
-                <div className="text-lg font-black italic text-green-500">
-                  {p.economyRate || 0}
+              ))}
+              {bestEconomy.length === 0 && (
+                <div className="text-center text-text-secondary py-6 text-sm">
+                  Minimum 2 overs bowled
                 </div>
-              </div>
-            ))}
-            {bestEconomy.length === 0 && (
-              <div className="text-center text-text-dim py-4 text-xs">
-                Min 2 overs bowled
-              </div>
-            )}
+              )}
+            </div>
           </div>
         </div>
       </div>
