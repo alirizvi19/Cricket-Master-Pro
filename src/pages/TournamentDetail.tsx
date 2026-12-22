@@ -165,6 +165,8 @@ export default function TournamentDetail() {
   const [copiedInviteLink, setCopiedInviteLink] = useState(false);
   const [joiningViaInvite, setJoiningViaInvite] = useState(false);
   const [joinInviteError, setJoinInviteError] = useState<string | null>(null);
+  const [joinInviteSuccess, setJoinInviteSuccess] = useState<string | null>(null);
+  const [dismissedPublicInviteModal, setDismissedPublicInviteModal] = useState(false);
   const [removingMemberId, setRemovingMemberId] = useState<string | null>(null);
   const [memberError, setMemberError] = useState<string | null>(null);
   const backfilledTournamentIdRef = useRef<string | null>(null);
@@ -601,17 +603,29 @@ export default function TournamentDetail() {
 
   useEffect(() => {
     if (authLoading) return;
-    const inviteCode = searchParams.get("invite");
+    const inviteCode = searchParams.get("invite")?.trim();
     if (inviteCode && !user) {
+      const target = {
+        pathname: window.location.pathname,
+        search: window.location.search,
+      };
+      try {
+        sessionStorage.setItem("cricmaster_pending_redirect", target.pathname + target.search);
+      } catch {
+        // Ignore storage errors in restricted browsing modes
+      }
       navigate(`/login`, {
-        state: {
-          from: {
-            pathname: window.location.pathname,
-            search: window.location.search,
-          },
-        },
+        replace: true,
+        state: { from: target },
       });
       return;
+    }
+    if (inviteCode && user) {
+      try {
+        sessionStorage.removeItem("cricmaster_pending_redirect");
+      } catch {
+        // Ignore storage errors
+      }
     }
     fetchTournamentData();
   }, [id, user, authLoading, searchParams]);
@@ -763,6 +777,8 @@ export default function TournamentDetail() {
     if (!id || !user || !inviteCode || joiningViaInvite) return;
     setJoiningViaInvite(true);
     setJoinInviteError(null);
+    setJoinInviteSuccess(null);
+    const wasAccessDenied = accessDenied || !tournament;
     try {
       const batch = writeBatch(db);
       batch.set(doc(db, "tournaments", id, "inviteClaims", user.uid), {
@@ -774,20 +790,50 @@ export default function TournamentDetail() {
       });
       await batch.commit();
 
+      try {
+        sessionStorage.removeItem("cricmaster_pending_redirect");
+      } catch {
+        // Ignore storage errors
+      }
+
+      setDismissedPublicInviteModal(false);
+      setTournament((prev: any) => {
+        if (!prev) return prev;
+        const prevMembers: string[] = Array.isArray(prev.memberIds) ? prev.memberIds : [];
+        if (prevMembers.includes(user.uid)) return prev;
+        return { ...prev, memberIds: [...prevMembers, user.uid] };
+      });
+      setJoinInviteSuccess(
+        `You joined ${tournament?.name || "this tournament"} as a member.`
+      );
+
       const nextParams = new URLSearchParams(searchParams);
       nextParams.delete("invite");
       setSearchParams(nextParams, { replace: true });
       setAccessDenied(false);
-      setLoading(true);
+      if (wasAccessDenied) {
+        setLoading(true);
+      }
       await fetchTournamentData();
     } catch (err: any) {
       console.error("Failed to join via invite link:", err);
-      if (err?.code === "permission-denied") {
+      const code = err?.code || "";
+      if (code === "permission-denied") {
         setJoinInviteError(
-          "This invite link is invalid or has been turned off. Ask your organizer for a new link."
+          "Could not join: this invite link is invalid, expired, or has been turned off. Ask your organizer for a new link."
+        );
+      } else if (
+        code === "unavailable" ||
+        String(err?.message || "").toLowerCase().includes("offline") ||
+        String(err?.message || "").toLowerCase().includes("network")
+      ) {
+        setJoinInviteError(
+          "Could not join: check your internet connection and try again."
         );
       } else {
-        setJoinInviteError("Could not join tournament. Please try again.");
+        setJoinInviteError(
+          `Could not join tournament${code ? ` (${code})` : ""}. Please try again.`
+        );
       }
     } finally {
       setJoiningViaInvite(false);
@@ -1383,24 +1429,141 @@ export default function TournamentDetail() {
         )}
       </header>
 
+      {joinInviteSuccess && (
+        <div
+          className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 flex items-center justify-between gap-3"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="flex items-center gap-2 text-sm font-medium">
+            <Check size={18} className="shrink-0" aria-hidden="true" />
+            <span>{joinInviteSuccess}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setJoinInviteSuccess(null)}
+            aria-label="Dismiss message"
+            className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-lg hover:bg-emerald-500/15 transition-colors shrink-0"
+          >
+            <X size={16} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       {user &&
-        searchParams.get("invite") &&
+        searchParams.get("invite")?.trim() &&
         !isOrganizer &&
         !memberIds.includes(user.uid) && (
-          <div className="p-4 rounded-xl bg-bg-secondary border border-brand-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="space-y-0.5">
-              <p className="text-sm font-semibold text-text-primary">You were invited to join this tournament</p>
-              {joinInviteError && (
-                <p className="text-xs text-red-300" role="alert">{joinInviteError}</p>
-              )}
+          <>
+            {!dismissedPublicInviteModal && (
+              <div
+                className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="join-tournament-invite-title"
+              >
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.96 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  transition={{ duration: 0.16 }}
+                  className="w-full max-w-md bg-bg-secondary border border-border-strong rounded-2xl p-6 space-y-5 text-center shadow-2xl"
+                >
+                  <div className="w-14 h-14 mx-auto bg-brand-muted border border-brand-border rounded-xl flex items-center justify-center text-brand">
+                    {tournament.isPublic ? (
+                      <Users size={26} aria-hidden="true" />
+                    ) : (
+                      <Lock size={26} aria-hidden="true" />
+                    )}
+                  </div>
+                  <div className="space-y-1.5">
+                    <h2
+                      id="join-tournament-invite-title"
+                      className="text-xl font-bold text-text-primary"
+                    >
+                      Join {tournament.name || "tournament"}
+                    </h2>
+                    <p className="text-sm text-text-secondary">
+                      Tap Join tournament below to be added as a member. You have not joined until you confirm.
+                    </p>
+                  </div>
+                  {joinInviteError && (
+                    <div
+                      className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-xs text-left"
+                      role="alert"
+                    >
+                      {joinInviteError}
+                    </div>
+                  )}
+                  <div className="flex flex-col gap-2.5">
+                    <button
+                      type="button"
+                      onClick={handleJoinViaInvite}
+                      disabled={joiningViaInvite}
+                      className="w-full min-h-[44px] px-5 bg-brand hover:bg-brand-hover text-black rounded-lg text-sm font-semibold transition-colors disabled:opacity-60"
+                    >
+                      {joiningViaInvite ? "Joining..." : "Join tournament"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDismissedPublicInviteModal(true)}
+                      disabled={joiningViaInvite}
+                      className="w-full min-h-[44px] px-5 bg-bg-surface hover:bg-border-strong border border-border-main text-text-primary rounded-lg text-sm font-medium transition-colors disabled:opacity-60"
+                    >
+                      Continue viewing
+                    </button>
+                  </div>
+                </motion.div>
+              </div>
+            )}
+
+            <div className="p-4 rounded-xl bg-bg-secondary border border-brand-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <p className="text-sm font-semibold text-text-primary">
+                  You were invited to join {tournament.name || "this tournament"}
+                </p>
+                <p className="text-xs text-text-dim">
+                  You are not a member yet. Click Join tournament to confirm.
+                </p>
+                {joinInviteError && (
+                  <p className="text-xs text-red-300 pt-1" role="alert">{joinInviteError}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={handleJoinViaInvite}
+                disabled={joiningViaInvite}
+                className="min-h-[44px] px-5 bg-brand hover:bg-brand-hover text-black rounded-lg text-sm font-semibold shrink-0 disabled:opacity-60 transition-colors"
+              >
+                {joiningViaInvite ? "Joining..." : "Join tournament"}
+              </button>
+            </div>
+          </>
+        )}
+
+      {user &&
+        searchParams.get("invite")?.trim() &&
+        !isOrganizer &&
+        memberIds.includes(user.uid) &&
+        !joinInviteSuccess && (
+          <div
+            className="p-4 rounded-xl bg-bg-secondary border border-border-main flex items-center justify-between gap-3"
+            role="status"
+          >
+            <div className="flex items-center gap-2 text-sm text-text-secondary">
+              <Check size={16} className="text-brand shrink-0" aria-hidden="true" />
+              <span>You are already a member of this tournament.</span>
             </div>
             <button
               type="button"
-              onClick={handleJoinViaInvite}
-              disabled={joiningViaInvite}
-              className="min-h-[44px] px-5 bg-brand hover:bg-brand-hover text-black rounded-lg text-sm font-semibold shrink-0 disabled:opacity-60 transition-colors"
+              onClick={() => {
+                const nextParams = new URLSearchParams(searchParams);
+                nextParams.delete("invite");
+                setSearchParams(nextParams, { replace: true });
+              }}
+              aria-label="Dismiss message"
+              className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-lg text-text-dim hover:text-text-primary hover:bg-bg-surface transition-colors shrink-0"
             >
-              {joiningViaInvite ? "Joining..." : "Join tournament"}
+              <X size={16} aria-hidden="true" />
             </button>
           </div>
         )}

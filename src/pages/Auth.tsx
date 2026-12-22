@@ -11,6 +11,28 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { motion } from 'motion/react';
 import { LogIn, UserPlus, Mail, Lock, AlertCircle, User } from 'lucide-react';
 
+const PENDING_REDIRECT_KEY = 'cricmaster_pending_redirect';
+
+function getPostAuthDestination(locationState: any): string {
+  const stateFrom = locationState?.from;
+  if (stateFrom?.pathname && typeof stateFrom.pathname === 'string') {
+    const search = typeof stateFrom.search === 'string' ? stateFrom.search : '';
+    const candidate = `${stateFrom.pathname}${search}`;
+    if (candidate.startsWith('/') && !candidate.startsWith('//')) {
+      return candidate;
+    }
+  }
+  try {
+    const stored = sessionStorage.getItem(PENDING_REDIRECT_KEY);
+    if (stored && stored.startsWith('/') && !stored.startsWith('//')) {
+      return stored;
+    }
+  } catch {
+    // Ignore storage errors in restricted browsing modes
+  }
+  return '/dashboard';
+}
+
 export default function Auth() {
   const [isLogin, setIsLogin] = useState(true);
   const [email, setEmail] = useState('');
@@ -20,8 +42,15 @@ export default function Auth() {
   const [loading, setLoading] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
-  const from = location.state?.from?.pathname || '/dashboard';
-  const search = location.state?.from?.search || '';
+  const redirectAfterAuth = () => {
+    const destination = getPostAuthDestination(location.state);
+    try {
+      sessionStorage.removeItem(PENDING_REDIRECT_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    navigate(destination, { replace: true });
+  };
 
   const handleGoogleSignIn = async () => {
     setError('');
@@ -40,7 +69,7 @@ export default function Auth() {
           createdAt: new Date().toISOString(),
         });
       }
-      navigate(from + search, { replace: true });
+      redirectAfterAuth();
     } catch (err: any) {
       if (err.code === 'auth/popup-closed-by-user') return;
       setError(err.message);
@@ -65,7 +94,7 @@ export default function Auth() {
           createdAt: new Date().toISOString(),
         });
       }
-      navigate(from + search, { replace: true });
+      redirectAfterAuth();
     } catch (err: any) {
       console.error(err);
       if (err.code === 'auth/invalid-credential' || String(err.message).includes('invalid-credential')) {
