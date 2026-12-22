@@ -78,6 +78,33 @@ service cloud.firestore {
              isTournamentScorerId(get(matchPath).data.get('tournamentId', ''));
     }
 
+    function canReadTournamentData(data) {
+      return ('isPublic' in data && data.isPublic == true) ||
+             (isSignedIn() && (
+               ('organizerId' in data && data.organizerId == request.auth.uid) ||
+               ('memberIds' in data && data.memberIds is list && request.auth.uid in data.memberIds) ||
+               ('scorerIds' in data && data.scorerIds is list && request.auth.uid in data.scorerIds) ||
+               ('scorers' in data && data.scorers is list && request.auth.uid in data.scorers) ||
+               isAdmin()
+             ));
+    }
+
+    function canReadTournament(tournamentId) {
+      let tPath = /databases/$(database)/documents/tournaments/$(tournamentId);
+      return isValidId(tournamentId) &&
+             exists(tPath) &&
+             canReadTournamentData(get(tPath).data);
+    }
+
+    function canReadPlayer(data) {
+      return (isSignedIn() && ('userId' in data && data.userId == request.auth.uid)) ||
+             ('tournamentId' in data && isValidId(data.tournamentId) && canReadTournament(data.tournamentId)) ||
+             ('teamId' in data && isValidId(data.teamId) &&
+              exists(/databases/$(database)/documents/teams/$(data.teamId)) &&
+              canReadTournament(get(/databases/$(database)/documents/teams/$(data.teamId)).data.get('tournamentId', ''))) ||
+             isAdmin();
+    }
+
     // --- Validation Blueprints ---
 
     function isValidUserData(data) {
@@ -98,6 +125,7 @@ service cloud.firestore {
              (!('endDate' in data) || data.endDate is string) &&
              (!('scorers' in data) || data.scorers is list) &&
              isValidScorerIds(data) &&
+             isValidMemberIds(data) &&
              (!('isPublic' in data) || data.isPublic is bool);
     }
 
@@ -112,6 +140,96 @@ service cloud.firestore {
     function isValidScorerIdsUpdate() {
       return !incoming().diff(existing()).affectedKeys().hasAny(['scorerIds']) ||
              isValidScorerIds(incoming());
+    }
+
+    function isValidMemberIds(data) {
+      return !('memberIds' in data) || (
+        data.memberIds is list &&
+        data.memberIds.size() <= 500 &&
+        (data.memberIds.size() == 0 || data.memberIds[0] is string)
+      );
+    }
+
+    function isValidMemberIdsUpdate() {
+      return !incoming().diff(existing()).affectedKeys().hasAny(['memberIds']) ||
+             isValidMemberIds(incoming());
+    }
+
+    function isValidInviteConfig(data) {
+      return data.keys().hasOnly(['code', 'enabled', 'updatedAt']) &&
+             data.code is string &&
+             data.code.size() >= 16 &&
+             data.code.size() <= 128 &&
+             data.code.matches('^[a-zA-Z0-9_\\-]+$') &&
+             data.enabled is bool &&
+             (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    function isValidInviteCodeClaim(tournamentId, code) {
+      let inviteConfigPath = /databases/$(database)/documents/tournaments/$(tournamentId)/private/invite;
+      return isValidId(tournamentId) &&
+             code is string &&
+             code.size() >= 16 &&
+             code.size() <= 128 &&
+             exists(inviteConfigPath) &&
+             get(inviteConfigPath).data.get('enabled', false) == true &&
+             get(inviteConfigPath).data.get('code', '') is string &&
+             get(inviteConfigPath).data.get('code', '') == code;
+    }
+
+    function isValidTeamInvitationMemberClaim(tournamentId, invitationId) {
+      let invPath = /databases/$(database)/documents/invitations/$(invitationId);
+      return isValidId(tournamentId) &&
+             isValidId(invitationId) &&
+             exists(invPath) &&
+             isVerifiedInvitedEmail(get(invPath).data) &&
+             get(invPath).data.get('status', '') == 'pending' &&
+             get(invPath).data.get('tournamentId', '') == tournamentId &&
+             getAfter(invPath).data.get('status', '') == 'accepted';
+    }
+
+    function isValidInviteClaim(tournamentId, data) {
+      let tournamentPath = /databases/$(database)/documents/tournaments/$(tournamentId);
+      return isSignedIn() &&
+             exists(tournamentPath) &&
+             request.auth.uid in getAfter(tournamentPath).data.get('memberIds', []) &&
+             (!('claimedAt' in data) || (data.claimedAt is string && data.claimedAt.size() <= 50)) &&
+             (
+               (data.keys().hasOnly(['code', 'claimedAt']) && isValidInviteCodeClaim(tournamentId, data.code)) ||
+               (data.keys().hasOnly(['invitationId', 'claimedAt']) && isValidTeamInvitationMemberClaim(tournamentId, data.invitationId))
+             );
+    }
+
+    function isValidInviteClaimAfter(claimPath, tournamentId) {
+      let claimData = getAfter(claimPath).data;
+      return ('code' in claimData && isValidInviteCodeClaim(tournamentId, claimData.code)) ||
+             ('invitationId' in claimData && isValidTeamInvitationMemberClaim(tournamentId, claimData.invitationId));
+    }
+
+    function isValidInviteMemberJoin(tournamentId) {
+      let claimPath = /databases/$(database)/documents/tournaments/$(tournamentId)/inviteClaims/$(request.auth.uid);
+      let oldM = existing().get('memberIds', []);
+      let newM = incoming().get('memberIds', []);
+      let affected = incoming().diff(existing()).affectedKeys();
+      return isSignedIn() &&
+             isValidId(tournamentId) &&
+             oldM is list &&
+             newM is list &&
+             affected.hasOnly(['memberIds']) &&
+             (
+               (
+                 newM.size() == oldM.size() + 1 &&
+                 newM.hasAll(oldM) &&
+                 newM.removeAll(oldM) == [request.auth.uid]
+               ) ||
+               (
+                 newM.size() == oldM.size() &&
+                 newM.hasAll(oldM) &&
+                 request.auth.uid in oldM
+               )
+             ) &&
+             existsAfter(claimPath) &&
+             isValidInviteClaimAfter(claimPath, tournamentId);
     }
 
     function isValidTeam(data) {
@@ -586,20 +704,36 @@ service cloud.firestore {
     }
     
     match /tournaments/{tournamentId} {
-      allow get: if true;
-      allow list: if true;
-      allow create: if isSignedIn() && incoming().organizerId == request.auth.uid && isValidScorerIds(incoming());
-      allow update: if isValidScorerIdsUpdate() && (
+      allow get, list: if canReadTournamentData(existing());
+      allow create: if isSignedIn() &&
+                    incoming().organizerId == request.auth.uid &&
+                    isValidScorerIds(incoming()) &&
+                    isValidMemberIds(incoming());
+      allow update: if isValidScorerIdsUpdate() && isValidMemberIdsUpdate() && (
                     isAdmin() ||
                     isTournamentOrganizer(tournamentId) ||
-                    (isTournamentOfficial(tournamentId) && !incoming().diff(existing()).affectedKeys().hasAny(['organizerId', 'scorers', 'scorerIds']))
+                    (isTournamentOfficial(tournamentId) && !incoming().diff(existing()).affectedKeys().hasAny(['organizerId', 'scorers', 'scorerIds', 'memberIds', 'isPublic'])) ||
+                    isValidInviteMemberJoin(tournamentId)
                     );
       allow delete: if isAdmin() || isTournamentOrganizer(tournamentId);
+
+      match /private/{docId} {
+        allow get, list, delete: if isAdmin() || isTournamentOrganizer(tournamentId);
+        allow create, update: if (isAdmin() || isTournamentOrganizer(tournamentId)) &&
+                              docId == 'invite' &&
+                              isValidInviteConfig(incoming());
+      }
+
+      match /inviteClaims/{claimUid} {
+        allow get: if isAdmin() || isTournamentOrganizer(tournamentId) || isOwner(claimUid);
+        allow list, delete: if isAdmin() || isTournamentOrganizer(tournamentId);
+        allow create, update: if isOwner(claimUid) && isValidInviteClaim(tournamentId, incoming());
+      }
     }
 
     // RESTORED SECURITY: Locked down from "if isSignedIn()"
     match /teams/{teamId} {
-      allow get, list: if true;
+      allow get, list: if canReadTournament(existing().get('tournamentId', ''));
       allow create: if isAdmin() || isTournamentOrganizer(incoming().get('tournamentId', ''));
       allow update: if isAdmin() ||
                     isTournamentOrganizer(existing().get('tournamentId', '')) ||
@@ -609,7 +743,7 @@ service cloud.firestore {
 
     // RESTORED SECURITY: Locked down from "if isSignedIn()"
     match /players/{playerId} {
-      allow get, list: if true;
+      allow get, list: if canReadPlayer(existing());
       allow create: if isSignedIn() && (
         isInvitedPlayerCreate(playerId, incoming()) ||
         isTeamOrganizer(incoming().get('teamId', ''))
@@ -623,7 +757,7 @@ service cloud.firestore {
 
     // RESTORED SECURITY: Locked down from "if isSignedIn()"
     match /matches/{matchId} {
-      allow get, list: if true;
+      allow get, list: if canReadTournament(existing().get('tournamentId', ''));
       allow create: if isAdmin() || isTournamentOfficial(incoming().get('tournamentId', ''));
       allow update: if isAdmin() ||
                     isTournamentOfficial(existing().get('tournamentId', '')) ||
@@ -635,7 +769,7 @@ service cloud.firestore {
       allow delete: if isAdmin() || isOwner(existing().get('organizerId', '')) || isTournamentOrganizer(existing().get('tournamentId', ''));
 
       match /balls/{ballId} {
-        allow get, list: if true;
+        allow get, list: if canReadTournament(get(/databases/$(database)/documents/matches/$(matchId)).data.get('tournamentId', ''));
         allow create: if (
           isAdmin() ||
           isMatchOrganizer(matchId) ||

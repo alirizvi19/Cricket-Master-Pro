@@ -13,6 +13,7 @@ import {
   where,
   getDocs,
   addDoc,
+  setDoc,
   updateDoc,
   arrayUnion,
   deleteDoc,
@@ -20,6 +21,7 @@ import {
   orderBy,
   onSnapshot,
   runTransaction,
+  writeBatch,
 } from "firebase/firestore";
 import React, { useState, useEffect, useRef, useMemo, Suspense } from "react";
 import { lazyWithRetry, importWithRetry } from "@/src/lib/lazyWithRetry";
@@ -60,6 +62,10 @@ import {
   Crown,
   TrendingUp,
   ShieldCheck,
+  Lock,
+  Globe,
+  Copy,
+  RefreshCw,
 } from "lucide-react";
 import { compressAndResizeFile } from "../lib/imageUtils";
 import StatusBadge from "../components/StatusBadge";
@@ -95,6 +101,12 @@ const getShareableUrl = (path: string) => {
   // We want shared links to always use the public -pre- host if we are in the dev environment
   const shareableHost = host.replace("ais-dev-", "ais-pre-");
   return `${protocol}//${shareableHost}${path}`;
+};
+
+const generateInviteCode = (): string => {
+  const bytes = new Uint8Array(18);
+  window.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 };
 
 const isUploadedImageDataUrl = (url?: string | null): boolean =>
@@ -144,6 +156,18 @@ export default function TournamentDetail() {
   const [usersMap, setUsersMap] = useState<Record<string, any>>({});
   const [togglingScorerId, setTogglingScorerId] = useState<string | null>(null);
   const [scorerError, setScorerError] = useState<string | null>(null);
+  const [accessDenied, setAccessDenied] = useState(false);
+  const [inviteConfig, setInviteConfig] = useState<{ code: string; enabled: boolean; updatedAt?: string } | null>(null);
+  const [loadingInviteConfig, setLoadingInviteConfig] = useState(false);
+  const [savingInviteConfig, setSavingInviteConfig] = useState(false);
+  const [inviteConfigError, setInviteConfigError] = useState<string | null>(null);
+  const [inviteConfigSuccess, setInviteConfigSuccess] = useState<string | null>(null);
+  const [copiedInviteLink, setCopiedInviteLink] = useState(false);
+  const [joiningViaInvite, setJoiningViaInvite] = useState(false);
+  const [joinInviteError, setJoinInviteError] = useState<string | null>(null);
+  const [removingMemberId, setRemovingMemberId] = useState<string | null>(null);
+  const [memberError, setMemberError] = useState<string | null>(null);
+  const backfilledTournamentIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!user) {
@@ -214,7 +238,7 @@ export default function TournamentDetail() {
     endDate: "",
     logoUrl: "",
     status: "upcoming",
-    isPublic: true,
+    isPublic: false,
     oversPerMatch: 20,
   });
   const [savingSettings, setSavingSettings] = useState(false);
@@ -257,6 +281,88 @@ export default function TournamentDetail() {
     return `${yyyy}-${mm}-${dd}`;
   };
 
+  const loadInviteConfig = async () => {
+    if (!id) return;
+    setLoadingInviteConfig(true);
+    setInviteConfigError(null);
+    try {
+      const inviteSnap = await getDoc(doc(db, "tournaments", id, "private", "invite"));
+      if (inviteSnap.exists()) {
+        const data = inviteSnap.data() as any;
+        setInviteConfig({
+          code: data.code || "",
+          enabled: Boolean(data.enabled),
+          updatedAt: data.updatedAt,
+        });
+      } else {
+        setInviteConfig(null);
+      }
+    } catch (err) {
+      console.error("Failed to load invite config:", err);
+      setInviteConfigError("Could not load invite link settings.");
+    } finally {
+      setLoadingInviteConfig(false);
+    }
+  };
+
+  const handleSaveInviteConfig = async (next: { code: string; enabled: boolean }, successMsg: string) => {
+    if (!id) return;
+    setSavingInviteConfig(true);
+    setInviteConfigError(null);
+    setInviteConfigSuccess(null);
+    try {
+      const payload = {
+        code: next.code,
+        enabled: next.enabled,
+        updatedAt: new Date().toISOString(),
+      };
+      await setDoc(doc(db, "tournaments", id, "private", "invite"), payload);
+      setInviteConfig(payload);
+      setInviteConfigSuccess(successMsg);
+    } catch (err) {
+      console.error("Failed to save invite config:", err);
+      setInviteConfigError("Could not update invite link. Please try again.");
+    } finally {
+      setSavingInviteConfig(false);
+    }
+  };
+
+  const handleCopyInviteLink = async () => {
+    if (!id || !inviteConfig?.code) return;
+    const link = getShareableUrl(`/tournament/${id}?invite=${inviteConfig.code}`);
+    const ok = await copyTextToClipboard(link);
+    if (ok) {
+      setCopiedInviteLink(true);
+      setTimeout(() => setCopiedInviteLink(false), 2000);
+    } else {
+      setInviteConfigError("Could not copy link. Please copy it manually.");
+    }
+  };
+
+  const handleRemoveMember = async (memberUid: string) => {
+    if (!id || !memberUid || removingMemberId) return;
+    setRemovingMemberId(memberUid);
+    setMemberError(null);
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, "tournaments", id), {
+        memberIds: arrayRemove(memberUid),
+      });
+      batch.delete(doc(db, "tournaments", id, "inviteClaims", memberUid));
+      await batch.commit();
+      setTournament((prev: any) => {
+        if (!prev) return prev;
+        const prevList: string[] = Array.isArray(prev.memberIds) ? prev.memberIds : [];
+        return { ...prev, memberIds: prevList.filter((uid) => uid !== memberUid) };
+      });
+    } catch (err) {
+      console.error("Failed to remove member:", err);
+      setMemberError("Could not remove member. Please try again.");
+    } finally {
+      setRemovingMemberId(null);
+    }
+  };
+
   const openSettingsModal = () => {
     if (!tournament) return;
     setSettingsForm({
@@ -271,7 +377,11 @@ export default function TournamentDetail() {
     });
     setSettingsError(null);
     setSettingsSuccess(null);
+    setInviteConfigError(null);
+    setInviteConfigSuccess(null);
+    setMemberError(null);
     setShowSettingsModal(true);
+    loadInviteConfig();
   };
 
   const handleSettingsLogoSelect = async (file: File) => {
@@ -490,8 +600,21 @@ export default function TournamentDetail() {
   };
 
   useEffect(() => {
+    if (authLoading) return;
+    const inviteCode = searchParams.get("invite");
+    if (inviteCode && !user) {
+      navigate(`/login`, {
+        state: {
+          from: {
+            pathname: window.location.pathname,
+            search: window.location.search,
+          },
+        },
+      });
+      return;
+    }
     fetchTournamentData();
-  }, [id, user]);
+  }, [id, user, authLoading, searchParams]);
 
   useEffect(() => {
     if (authLoading) return;
@@ -583,54 +706,153 @@ export default function TournamentDetail() {
 
   const fetchTournamentData = async () => {
     if (!id) return;
+    setAccessDenied(false);
     try {
-      const [docSnap, teamsSnap] = await Promise.all([
-        getDoc(doc(db, "tournaments", id)),
-        getDocs(query(collection(db, "teams"), where("tournamentId", "==", id))),
-      ]);
+      const docSnap = await getDoc(doc(db, "tournaments", id));
 
-      if (docSnap.exists()) {
-        setTournament({ id: docSnap.id, ...docSnap.data() });
-
-        const teamsData = teamsSnap.docs.map((d) => ({
-          id: d.id,
-          ...d.data(),
-        }));
-
-        if (teamsData.length > 0) {
-          const teamIds = teamsData.map((t) => t.id);
-          const chunks: string[][] = [];
-          for (let i = 0; i < teamIds.length; i += 10) {
-            chunks.push(teamIds.slice(i, i + 10));
-          }
-          const playerSnaps = await Promise.all(
-            chunks.map((chunk) =>
-              getDocs(query(collection(db, "players"), where("teamId", "in", chunk)))
-            )
-          );
-          const allPlayers: any[] = [];
-          playerSnaps.forEach((snap) => {
-            snap.docs.forEach((d) => allPlayers.push({ id: d.id, ...d.data() }));
-          });
-
-          const teamsWithPlayers = teamsData.map((team) => ({
-            ...team,
-            fullPlayers: allPlayers.filter((p) => p.teamId === team.id),
-          }));
-          setTeams(teamsWithPlayers);
-        } else {
-          setTeams(teamsData);
-        }
+      if (!docSnap.exists()) {
+        setTournament(null);
+        setTeams([]);
+        return;
       }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.GET, `tournaments/${id}`);
+
+      setTournament({ id: docSnap.id, ...docSnap.data() });
+
+      const teamsSnap = await getDocs(
+        query(collection(db, "teams"), where("tournamentId", "==", id))
+      );
+      const teamsData = teamsSnap.docs.map((d) => ({
+        id: d.id,
+        ...d.data(),
+      }));
+
+      if (teamsData.length > 0) {
+        const playerSnaps = await Promise.all(
+          teamsData.map((team) =>
+            getDocs(query(collection(db, "players"), where("teamId", "==", team.id)))
+          )
+        );
+        const allPlayers: any[] = [];
+        playerSnaps.forEach((snap) => {
+          snap.docs.forEach((d) => allPlayers.push({ id: d.id, ...d.data() }));
+        });
+
+        const teamsWithPlayers = teamsData.map((team) => ({
+          ...team,
+          fullPlayers: allPlayers.filter((p) => p.teamId === team.id),
+        }));
+        setTeams(teamsWithPlayers);
+      } else {
+        setTeams(teamsData);
+      }
+    } catch (err: any) {
+      if (err?.code === "permission-denied") {
+        setAccessDenied(true);
+        setTournament(null);
+        setTeams([]);
+      } else {
+        handleFirestoreError(err, OperationType.GET, `tournaments/${id}`);
+      }
     } finally {
       setLoading(false);
     }
   };
 
+  const handleJoinViaInvite = async () => {
+    const inviteCode = searchParams.get("invite")?.trim();
+    if (!id || !user || !inviteCode || joiningViaInvite) return;
+    setJoiningViaInvite(true);
+    setJoinInviteError(null);
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, "tournaments", id, "inviteClaims", user.uid), {
+        code: inviteCode,
+        claimedAt: new Date().toISOString(),
+      });
+      batch.update(doc(db, "tournaments", id), {
+        memberIds: arrayUnion(user.uid),
+      });
+      await batch.commit();
+
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete("invite");
+      setSearchParams(nextParams, { replace: true });
+      setAccessDenied(false);
+      setLoading(true);
+      await fetchTournamentData();
+    } catch (err: any) {
+      console.error("Failed to join via invite link:", err);
+      if (err?.code === "permission-denied") {
+        setJoinInviteError(
+          "This invite link is invalid or has been turned off. Ask your organizer for a new link."
+        );
+      } else {
+        setJoinInviteError("Could not join tournament. Please try again.");
+      }
+    } finally {
+      setJoiningViaInvite(false);
+    }
+  };
+
+  // One-time-per-load additive backfill for existing tournaments when opened by organizer or admin
   useEffect(() => {
-    if (!id) return;
+    if (authLoading || loading || !id || !tournament) return;
+    const isTourneyOrganizer = Boolean(isAdmin || user?.uid === tournament.organizerId);
+    if (!isTourneyOrganizer) return;
+    if (backfilledTournamentIdRef.current === id) return;
+    backfilledTournamentIdRef.current = id;
+
+    const existingMemberIds = new Set<string>(
+      Array.isArray(tournament.memberIds) ? tournament.memberIds.filter((u: any) => typeof u === "string") : []
+    );
+    const candidates = new Set<string>();
+    if (typeof tournament.organizerId === "string" && tournament.organizerId) {
+      candidates.add(tournament.organizerId);
+    }
+    if (Array.isArray(tournament.scorerIds)) {
+      tournament.scorerIds.forEach((uid: any) => {
+        if (typeof uid === "string" && uid) candidates.add(uid);
+      });
+    }
+    if (Array.isArray(tournament.scorers)) {
+      tournament.scorers.forEach((uid: any) => {
+        if (typeof uid === "string" && uid) candidates.add(uid);
+      });
+    }
+    teams.forEach((team: any) => {
+      (team.fullPlayers || []).forEach((p: any) => {
+        if (typeof p.userId === "string" && p.userId) candidates.add(p.userId);
+      });
+    });
+
+    const missing = Array.from(candidates).filter((uid) => !existingMemberIds.has(uid));
+    if (missing.length === 0) return;
+
+    updateDoc(doc(db, "tournaments", id), {
+      memberIds: arrayUnion(...missing),
+    })
+      .then(() => {
+        setTournament((prev: any) => {
+          if (!prev) return prev;
+          const merged = Array.from(
+            new Set([
+              ...(Array.isArray(prev.memberIds) ? prev.memberIds : []),
+              ...missing,
+            ])
+          );
+          return { ...prev, memberIds: merged };
+        });
+      })
+      .catch((err) => {
+        console.error("Failed to backfill memberIds:", err);
+      });
+  }, [authLoading, loading, id, tournament?.id, isAdmin, user?.uid, teams]);
+
+  useEffect(() => {
+    if (!id || authLoading || !tournament?.id) {
+      setMatches([]);
+      return;
+    }
     const matchesQ = query(
       collection(db, "matches"),
       where("tournamentId", "==", id),
@@ -641,7 +863,7 @@ export default function TournamentDetail() {
       console.error("Error listening to matches:", err);
     });
     return () => unsubscribe();
-  }, [id]);
+  }, [id, authLoading, tournament?.id]);
 
   const [isAddingTeam, setIsAddingTeam] = useState(false);
 
@@ -686,6 +908,75 @@ export default function TournamentDetail() {
 
   if (loading || authLoading) return <Loading />;
   if (!tournament) {
+    const inviteCodeParam = searchParams.get("invite")?.trim();
+    if (accessDenied && inviteCodeParam && user) {
+      return (
+        <div className="flex flex-col items-center justify-center min-h-[60vh] px-4">
+          <div className="w-full max-w-md bg-bg-secondary border border-border-strong rounded-xl p-6 space-y-5 text-center">
+            <div className="w-14 h-14 mx-auto bg-brand-muted border border-brand-border rounded-xl flex items-center justify-center text-brand">
+              <Lock size={26} aria-hidden="true" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-xl font-bold text-text-primary">
+                Join private tournament
+              </h2>
+              <p className="text-sm text-text-secondary">
+                You were invited to view this tournament. Join as a member to see teams, matches, standings, and live scores.
+              </p>
+            </div>
+            {joinInviteError && (
+              <div
+                className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-xs text-left"
+                role="alert"
+              >
+                {joinInviteError}
+              </div>
+            )}
+            <div className="flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={handleJoinViaInvite}
+                disabled={joiningViaInvite}
+                className="w-full min-h-[44px] px-5 bg-brand hover:bg-brand-hover text-black rounded-lg text-sm font-semibold transition-colors disabled:opacity-60"
+              >
+                {joiningViaInvite ? "Joining..." : "Join tournament"}
+              </button>
+              <Link
+                to="/dashboard"
+                className="w-full min-h-[44px] px-5 bg-bg-surface hover:bg-border-strong border border-border-main text-text-primary rounded-lg text-sm font-medium inline-flex items-center justify-center transition-colors"
+              >
+                Back to dashboard
+              </Link>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (accessDenied) {
+      return (
+        <div className="flex flex-col items-center justify-center min-h-[60vh] space-y-5 px-4 text-center">
+          <div className="w-16 h-16 bg-bg-secondary rounded-full flex items-center justify-center border border-border-strong">
+            <Lock size={28} className="text-text-dim" aria-hidden="true" />
+          </div>
+          <div className="space-y-1.5">
+            <h2 className="text-xl sm:text-2xl font-bold text-text-primary">
+              Private tournament
+            </h2>
+            <p className="text-text-secondary text-sm max-w-xs mx-auto">
+              Ask your organizer for an invite link to view this tournament.
+            </p>
+          </div>
+          <Link
+            to={user ? "/dashboard" : "/tournaments"}
+            className="inline-flex items-center justify-center min-h-[44px] px-6 bg-brand text-black rounded-lg text-sm font-semibold hover:bg-brand-hover transition-colors"
+          >
+            {user ? "Return to dashboard" : "Browse public tournaments"}
+          </Link>
+        </div>
+      );
+    }
+
     return (
       <div className="flex flex-col items-center justify-center min-h-[60vh] space-y-6">
         <div className="w-20 h-20 bg-white/5 rounded-full flex items-center justify-center border border-white/10 group">
@@ -803,8 +1094,43 @@ export default function TournamentDetail() {
     userRole === 'scorer' ||
     Boolean(Array.isArray(tournament?.scorers) && tournament.scorers.includes(user?.uid));
   const scorerIds: string[] = Array.isArray(tournament?.scorerIds) ? tournament.scorerIds : [];
+  const memberIds: string[] = Array.isArray(tournament?.memberIds) ? tournament.memberIds : [];
   const isTournamentScorer = Boolean(user?.uid && scorerIds.includes(user.uid));
   const isScorer = isLegacyScorer || isTournamentScorer;
+
+  const handleAddMember = async (targetUserId: string) => {
+    if (!id || !isOrganizer || !targetUserId) return;
+    try {
+      await updateDoc(doc(db, "tournaments", id), {
+        memberIds: arrayUnion(targetUserId),
+      });
+      setTournament((prev: any) => {
+        if (!prev) return prev;
+        const prevList: string[] = Array.isArray(prev.memberIds) ? prev.memberIds : [];
+        if (prevList.includes(targetUserId)) return prev;
+        return { ...prev, memberIds: [...prevList, targetUserId] };
+      });
+    } catch (err) {
+      console.error("Failed to add member to tournament:", err);
+    }
+  };
+
+  const handleRemoveMemberIfOrphaned = async (targetUserId: string) => {
+    if (!id || !isOrganizer || !targetUserId) return;
+    if (targetUserId === tournament?.organizerId || scorerIds.includes(targetUserId)) return;
+    try {
+      await updateDoc(doc(db, "tournaments", id), {
+        memberIds: arrayRemove(targetUserId),
+      });
+      setTournament((prev: any) => {
+        if (!prev) return prev;
+        const prevList: string[] = Array.isArray(prev.memberIds) ? prev.memberIds : [];
+        return { ...prev, memberIds: prevList.filter((uid) => uid !== targetUserId) };
+      });
+    } catch (err) {
+      console.error("Failed to remove orphaned member:", err);
+    }
+  };
 
   const handleToggleScorer = async (targetUserId: string) => {
     if (!id || !isOrganizer || !targetUserId || togglingScorerId) return;
@@ -821,9 +1147,13 @@ export default function TournamentDetail() {
     setScorerError(null);
     setTogglingScorerId(targetUserId);
     try {
-      await updateDoc(doc(db, "tournaments", id), {
+      const updates: Record<string, any> = {
         scorerIds: isCurrentlyScorer ? arrayRemove(targetUserId) : arrayUnion(targetUserId),
-      });
+      };
+      if (!isCurrentlyScorer) {
+        updates.memberIds = arrayUnion(targetUserId);
+      }
+      await updateDoc(doc(db, "tournaments", id), updates);
       setTournament((prev: any) => {
         if (!prev) return prev;
         const prevList: string[] = Array.isArray(prev.scorerIds) ? prev.scorerIds : [];
@@ -832,7 +1162,12 @@ export default function TournamentDetail() {
           : prevList.includes(targetUserId)
           ? prevList
           : [...prevList, targetUserId];
-        return { ...prev, scorerIds: nextList };
+        const prevMembers: string[] = Array.isArray(prev.memberIds) ? prev.memberIds : [];
+        const nextMembers =
+          !isCurrentlyScorer && !prevMembers.includes(targetUserId)
+            ? [...prevMembers, targetUserId]
+            : prevMembers;
+        return { ...prev, scorerIds: nextList, memberIds: nextMembers };
       });
     } catch (err: any) {
       console.error("Failed to update tournament scorer:", err);
@@ -954,6 +1289,25 @@ export default function TournamentDetail() {
                   {formatOversLabel(tournament.oversPerMatch)}
                 </span>
               )}
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-bg-secondary rounded-md border border-border-main">
+                {tournament.isPublic ? (
+                  <>
+                    <Globe size={13} aria-hidden="true" />
+                    Public
+                  </>
+                ) : (
+                  <>
+                    <Lock size={13} aria-hidden="true" />
+                    Private
+                  </>
+                )}
+              </span>
+              {isOrganizer && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-bg-secondary rounded-md border border-border-main tabular-nums">
+                  <Users size={13} aria-hidden="true" />
+                  {memberIds.length} {pluralize(memberIds.length, "member", "members")}
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -1029,6 +1383,28 @@ export default function TournamentDetail() {
         )}
       </header>
 
+      {user &&
+        searchParams.get("invite") &&
+        !isOrganizer &&
+        !memberIds.includes(user.uid) && (
+          <div className="p-4 rounded-xl bg-bg-secondary border border-brand-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-sm font-semibold text-text-primary">You were invited to join this tournament</p>
+              {joinInviteError && (
+                <p className="text-xs text-red-300" role="alert">{joinInviteError}</p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={handleJoinViaInvite}
+              disabled={joiningViaInvite}
+              className="min-h-[44px] px-5 bg-brand hover:bg-brand-hover text-black rounded-lg text-sm font-semibold shrink-0 disabled:opacity-60 transition-colors"
+            >
+              {joiningViaInvite ? "Joining..." : "Join tournament"}
+            </button>
+          </div>
+        )}
+
       {/* Tabs */}
       <div className="flex gap-1 sm:gap-2 overflow-x-auto no-scrollbar border-b border-border-main -mx-4 px-4 md:mx-0 md:px-0">
         <TabButton
@@ -1084,6 +1460,8 @@ export default function TournamentDetail() {
             scorerError={scorerError}
             onAddPlayer={fetchTournamentData}
             onAddTeam={() => setShowTeamModal(true)}
+            onAddMember={isOrganizer ? handleAddMember : undefined}
+            onRemoveMemberIfOrphaned={isOrganizer ? handleRemoveMemberIfOrphaned : undefined}
             tournamentId={id!}
             tournamentName={tournament?.name || ""}
           />
@@ -1653,8 +2031,8 @@ export default function TournamentDetail() {
                           }}
                           className="w-full min-h-[44px] pl-3.5 pr-10 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand appearance-none cursor-pointer"
                         >
-                          <option value="public">Public (listed in gallery)</option>
-                          <option value="private">Private (link only)</option>
+                          <option value="private">Private (members &amp; invite link only)</option>
+                          <option value="public">Public (visible to everyone)</option>
                         </select>
                         <ChevronDown
                           size={16}
@@ -1686,6 +2064,189 @@ export default function TournamentDetail() {
                       }}
                       className="w-full min-h-[44px] px-3.5 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary tabular-nums outline-none focus:border-brand"
                     />
+                  </div>
+
+                  {/* Invite link section */}
+                  <div className="pt-4 border-t border-border-main space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-semibold text-text-primary">Invite link</h3>
+                        <p className="text-xs text-text-dim">
+                          Anyone signed in with this link can join as a viewer member.
+                        </p>
+                      </div>
+                      {inviteConfig && (
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-xs font-medium border shrink-0 ${
+                            inviteConfig.enabled
+                              ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
+                              : "bg-bg-surface text-text-dim border-border-main"
+                          }`}
+                        >
+                          {inviteConfig.enabled ? "Active" : "Off"}
+                        </span>
+                      )}
+                    </div>
+
+                    {inviteConfigError && (
+                      <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2" role="alert">
+                        {inviteConfigError}
+                      </p>
+                    )}
+                    {inviteConfigSuccess && (
+                      <p className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2">
+                        {inviteConfigSuccess}
+                      </p>
+                    )}
+
+                    {loadingInviteConfig ? (
+                      <p className="text-xs text-text-dim">Loading invite link...</p>
+                    ) : !inviteConfig ? (
+                      <button
+                        type="button"
+                        disabled={savingInviteConfig}
+                        onClick={() =>
+                          handleSaveInviteConfig(
+                            { code: generateInviteCode(), enabled: true },
+                            "Invite link created."
+                          )
+                        }
+                        className="w-full min-h-[44px] px-4 bg-bg-elevated hover:bg-bg-surface border border-border-strong rounded-lg text-sm font-medium text-text-primary inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+                      >
+                        <Link2 size={15} aria-hidden="true" />
+                        {savingInviteConfig ? "Creating..." : "Create invite link"}
+                      </button>
+                    ) : (
+                      <div className="space-y-2.5">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            readOnly
+                            aria-label="Invite link URL"
+                            value={getShareableUrl(`/tournament/${id}?invite=${inviteConfig.code}`)}
+                            className="flex-1 min-w-0 min-h-[44px] px-3 bg-bg-main border border-border-main rounded-lg text-xs text-text-secondary font-mono"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleCopyInviteLink}
+                            className="min-h-[44px] px-3.5 bg-bg-elevated hover:bg-bg-surface border border-border-strong rounded-lg text-xs font-semibold text-text-primary inline-flex items-center gap-1.5 shrink-0 transition-colors"
+                          >
+                            {copiedInviteLink ? (
+                              <>
+                                <Check size={14} className="text-brand" aria-hidden="true" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy size={14} aria-hidden="true" />
+                                Copy
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={savingInviteConfig}
+                            onClick={() =>
+                              handleSaveInviteConfig(
+                                { code: inviteConfig.code, enabled: !inviteConfig.enabled },
+                                inviteConfig.enabled ? "Invite link turned off." : "Invite link turned on."
+                              )
+                            }
+                            className="flex-1 min-w-[120px] min-h-[40px] px-3 bg-bg-surface hover:bg-border-strong border border-border-main rounded-lg text-xs font-medium text-text-primary transition-colors disabled:opacity-50"
+                          >
+                            {inviteConfig.enabled ? "Turn off link" : "Turn on link"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingInviteConfig}
+                            onClick={() =>
+                              handleSaveInviteConfig(
+                                { code: generateInviteCode(), enabled: true },
+                                "New invite link created. Previous links no longer work."
+                              )
+                            }
+                            className="flex-1 min-w-[140px] min-h-[40px] px-3 bg-bg-surface hover:bg-border-strong border border-border-main rounded-lg text-xs font-medium text-text-primary inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                          >
+                            <RefreshCw size={13} aria-hidden="true" />
+                            Regenerate link
+                          </button>
+                        </div>
+                        <p className="text-[11px] text-text-dim">
+                          Regenerating creates a new link and immediately stops old links from working.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Members section */}
+                  <div className="pt-4 border-t border-border-main space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-text-primary">
+                        Members ({memberIds.length})
+                      </h3>
+                    </div>
+                    {memberError && (
+                      <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2" role="alert">
+                        {memberError}
+                      </p>
+                    )}
+                    {memberIds.length === 0 ? (
+                      <p className="text-xs text-text-dim">No members yet.</p>
+                    ) : (
+                      <ul className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                        {memberIds.map((mUid) => {
+                          const mUser = usersMap[mUid];
+                          const isOrg = mUid === tournament.organizerId;
+                          const isMemberScorer = scorerIds.includes(mUid);
+                          const displayName = mUser?.displayName || mUser?.email || mUid;
+                          return (
+                            <li
+                              key={mUid}
+                              className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-bg-main border border-border-main"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-medium text-text-primary truncate">
+                                  {displayName}
+                                </p>
+                                {mUser?.email && mUser?.displayName && (
+                                  <p className="text-[11px] text-text-dim truncate">{mUser.email}</p>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                {isOrg ? (
+                                  <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-brand-muted text-amber-300 border border-brand-border">
+                                    Organizer
+                                  </span>
+                                ) : isMemberScorer ? (
+                                  <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-bg-surface text-text-secondary border border-border-main">
+                                    Scorer
+                                  </span>
+                                ) : (
+                                  <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-bg-surface text-text-dim border border-border-main">
+                                    Member
+                                  </span>
+                                )}
+                                {!isOrg && (
+                                  <button
+                                    type="button"
+                                    disabled={removingMemberId === mUid}
+                                    onClick={() => handleRemoveMember(mUid)}
+                                    className="min-h-[32px] px-2.5 rounded-md text-xs font-medium text-red-300 hover:bg-red-500/10 border border-transparent hover:border-red-500/30 transition-colors disabled:opacity-50"
+                                  >
+                                    {removingMemberId === mUid ? "..." : "Remove"}
+                                  </button>
+                                )}
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                    <p className="text-[11px] text-text-dim">
+                      If a removed member is still ticked as a Scorer, untick them in the Teams tab to revoke access too.
+                    </p>
                   </div>
                 </div>
 
@@ -2192,6 +2753,8 @@ function TeamsSection({
   scorerError = null,
   onAddPlayer,
   onAddTeam,
+  onAddMember,
+  onRemoveMemberIfOrphaned,
   tournamentId,
   tournamentName,
 }: {
@@ -2204,6 +2767,8 @@ function TeamsSection({
   scorerError?: string | null;
   onAddPlayer: () => void;
   onAddTeam?: () => void;
+  onAddMember?: (userId: string) => Promise<void> | void;
+  onRemoveMemberIfOrphaned?: (userId: string) => Promise<void> | void;
   tournamentId: string;
   tournamentName: string;
 }) {
@@ -2503,10 +3068,12 @@ function TeamsSection({
       // Update match documents where this team is involved (denormalized name cache)
       const matchesQA = query(
         collection(db, "matches"),
+        where("tournamentId", "==", tournamentId),
         where("teamAId", "==", teamId),
       );
       const matchesQB = query(
         collection(db, "matches"),
+        where("tournamentId", "==", tournamentId),
         where("teamBId", "==", teamId),
       );
 
@@ -2577,6 +3144,9 @@ function TeamsSection({
       await updateDoc(doc(db, "teams", showPlayerModal), {
         players: arrayUnion(playerObj),
       });
+      if (selectedRegUserId && onAddMember) {
+        await onAddMember(selectedRegUserId);
+      }
       onAddPlayer();
       setShowPlayerModal(null);
       setNewPlayerName("");
@@ -2604,6 +3174,16 @@ function TeamsSection({
       }
 
       await deleteDoc(doc(db, "players", player.id));
+      if (player.userId && onRemoveMemberIfOrphaned) {
+        const stillInAnyTeam = teams.some((t: any) =>
+          (t.fullPlayers || []).some(
+            (p: any) => p.id !== player.id && p.userId === player.userId
+          )
+        );
+        if (!stillInAnyTeam) {
+          await onRemoveMemberIfOrphaned(player.userId);
+        }
+      }
       onAddPlayer();
       setConfirmDeletePlayer(null);
     } catch (err) {
@@ -2757,6 +3337,11 @@ function TeamsSection({
       await updateDoc(doc(db, "joinRequests", request.id), {
         status: "approved",
       });
+
+      // 4. Add approved player's userId to tournament memberIds
+      if (request.userId && onAddMember) {
+        await onAddMember(request.userId);
+      }
       onAddPlayer();
     } catch (err) {
       handleFirestoreError(

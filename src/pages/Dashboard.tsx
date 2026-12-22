@@ -15,7 +15,7 @@ import {
 } from 'firebase/firestore';
 import React, { useState, useEffect, useMemo } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Plus, Trophy, Users, Calendar, ArrowRight, Activity, Trash2, MapPin, AlertCircle, Globe } from 'lucide-react';
+import { Plus, Trophy, Users, Calendar, ArrowRight, Activity, Trash2, MapPin, AlertCircle, Globe, Lock } from 'lucide-react';
 import { motion } from 'motion/react';
 import Loading from '../components/Loading';
 import StatusBadge from '../components/StatusBadge';
@@ -35,11 +35,11 @@ export default function Dashboard() {
   const [isCreating, setIsCreating] = useState(false);
   const navigate = useNavigate();
 
-  // Fetch tournaments owned by user
+  // Fetch tournaments visible to user (admin sees all; others see organizer/member/scorer)
   useEffect(() => {
-    if (!user) return;
+    if (authLoading || !user) return;
     fetchUserTournaments();
-  }, [user]);
+  }, [user, isAdmin, authLoading]);
 
   // Properly subscribe & unsubscribe to pending invitations
   useEffect(() => {
@@ -141,7 +141,17 @@ export default function Dashboard() {
         status: 'accepted',
       });
 
+      batch.set(doc(db, 'tournaments', invite.tournamentId, 'inviteClaims', user.uid), {
+        invitationId: invite.id,
+        claimedAt: new Date().toISOString(),
+      });
+
+      batch.update(doc(db, 'tournaments', invite.tournamentId), {
+        memberIds: arrayUnion(user.uid),
+      });
+
       await batch.commit();
+      await fetchUserTournaments();
     } catch (err: any) {
       handleFirestoreError(err, OperationType.WRITE, `invitations/${invite.id}`);
       const code = err?.code || '';
@@ -182,9 +192,26 @@ export default function Dashboard() {
     setError(null);
     setLoading(true);
     try {
-      const q = query(collection(db, 'tournaments'), where('organizerId', '==', user.uid));
-      const querySnapshot = await getDocs(q);
-      const fetchedTournaments = querySnapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+      let fetchedTournaments: any[] = [];
+      if (isAdmin) {
+        const querySnapshot = await getDocs(collection(db, 'tournaments'));
+        fetchedTournaments = querySnapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+      } else {
+        const [orgSnap, memberSnap, scorerSnap] = await Promise.all([
+          getDocs(query(collection(db, 'tournaments'), where('organizerId', '==', user.uid))),
+          getDocs(query(collection(db, 'tournaments'), where('memberIds', 'array-contains', user.uid))),
+          getDocs(query(collection(db, 'tournaments'), where('scorerIds', 'array-contains', user.uid))),
+        ]);
+        const byId = new Map<string, any>();
+        [orgSnap, memberSnap, scorerSnap].forEach((snap) => {
+          snap.docs.forEach((d) => {
+            if (!byId.has(d.id)) {
+              byId.set(d.id, { id: d.id, ...d.data() });
+            }
+          });
+        });
+        fetchedTournaments = Array.from(byId.values());
+      }
 
       fetchedTournaments.sort((a: any, b: any) => {
         const dateA = a.startDate ? new Date(a.startDate).getTime() : 0;
@@ -195,27 +222,21 @@ export default function Dashboard() {
       setTournaments(fetchedTournaments);
 
       if (fetchedTournaments.length > 0) {
-        const ids = fetchedTournaments.map((t: any) => t.id);
-        const chunks: string[][] = [];
-        for (let i = 0; i < ids.length; i += 10) {
-          chunks.push(ids.slice(i, i + 10));
-        }
-
-        // Run chunk queries in parallel instead of sequentially
-        const teamSnaps = await Promise.all(
-          chunks.map((chunk) =>
-            getDocs(query(collection(db, 'teams'), where('tournamentId', 'in', chunk)))
-          )
-        );
-
-        const counts: Record<string, number> = {};
-        teamSnaps.forEach((snap) => {
-          snap.docs.forEach((teamDoc) => {
-            const tId = teamDoc.data().tournamentId;
-            if (tId) {
-              counts[tId] = (counts[tId] || 0) + 1;
+        const countsEntries = await Promise.all(
+          fetchedTournaments.map(async (t: any) => {
+            try {
+              const snap = await getDocs(
+                query(collection(db, 'teams'), where('tournamentId', '==', t.id))
+              );
+              return [t.id, snap.size] as const;
+            } catch {
+              return [t.id, 0] as const;
             }
-          });
+          })
+        );
+        const counts: Record<string, number> = {};
+        countsEntries.forEach(([tId, count]) => {
+          counts[tId] = count;
         });
         setTeamCountsByTournament(counts);
       } else {
@@ -243,6 +264,8 @@ export default function Dashboard() {
         organizerName: user.displayName || user.email?.split('@')[0],
         startDate: new Date().toISOString(),
         status: 'upcoming',
+        isPublic: false,
+        memberIds: [user.uid],
         teams: [],
         matches: [],
       });
@@ -406,7 +429,7 @@ export default function Dashboard() {
         {tournaments.length === 0 ? (
           <div className="py-14 px-4 text-center bg-bg-secondary border border-dashed border-border-strong rounded-xl space-y-3">
             <Trophy size={36} className="mx-auto text-text-dim" aria-hidden="true" />
-            <p className="text-sm text-text-secondary font-medium">No tournaments created yet</p>
+            <p className="text-sm text-text-secondary font-medium">No tournaments yet</p>
             {isAdmin ? (
               <button
                 type="button"
@@ -416,12 +439,15 @@ export default function Dashboard() {
                 Create your first tournament <ArrowRight size={15} aria-hidden="true" />
               </button>
             ) : (
-              <Link
-                to="/tournaments"
-                className="min-h-[44px] px-4 rounded-lg text-sm font-semibold text-brand hover:text-brand-hover inline-flex items-center gap-1.5 mx-auto transition-colors"
-              >
-                Browse tournaments <ArrowRight size={15} aria-hidden="true" />
-              </Link>
+              <div className="space-y-2">
+                <p className="text-xs text-text-dim">Ask your organizer for an invite link</p>
+                <Link
+                  to="/tournaments"
+                  className="min-h-[44px] px-4 rounded-lg text-sm font-semibold text-brand hover:text-brand-hover inline-flex items-center gap-1.5 mx-auto transition-colors"
+                >
+                  Browse tournaments <ArrowRight size={15} aria-hidden="true" />
+                </Link>
+              </div>
             )}
           </div>
         ) : (
@@ -431,6 +457,7 @@ export default function Dashboard() {
                 key={t.id}
                 tournament={t}
                 teamCount={teamCountsByTournament[t.id] ?? (t.teams?.length || 0)}
+                canDelete={Boolean(isAdmin || t.organizerId === user?.uid)}
                 onDelete={() => handleDeleteTournament(t.id)}
               />
             ))}
@@ -534,17 +561,19 @@ function StatCard({
 function TournamentCard({
   tournament,
   teamCount,
+  canDelete,
   onDelete,
 }: {
   tournament: any;
   teamCount: number;
+  canDelete: boolean;
   onDelete: () => void | Promise<void>;
 }) {
   return (
     <div className="relative group bg-bg-secondary border border-border-main hover:border-border-strong rounded-xl p-4 flex flex-col gap-3 transition-colors">
       <Link to={`/tournament/${tournament.id}`} className="flex flex-col gap-3 flex-1 min-w-0">
         <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0 pr-10">
+          <div className={`flex items-center gap-3 min-w-0 ${canDelete ? 'pr-10' : ''}`}>
             <div className="w-11 h-11 rounded-lg bg-bg-surface border border-border-main flex items-center justify-center overflow-hidden shrink-0">
               {tournament.logoUrl ? (
                 <img
@@ -573,10 +602,15 @@ function TournamentCard({
 
         <div className="flex items-center flex-wrap gap-2">
           <StatusBadge status={tournament.status} />
-          {tournament.isPublic && (
+          {tournament.isPublic ? (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium bg-bg-surface text-text-secondary border border-border-main">
               <Globe size={11} aria-hidden="true" />
               Public
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium bg-bg-surface text-text-secondary border border-border-main">
+              <Lock size={11} aria-hidden="true" />
+              Private
             </span>
           )}
         </div>
@@ -592,19 +626,21 @@ function TournamentCard({
         </div>
       </Link>
 
-      <button
-        type="button"
-        onClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          onDelete();
-        }}
-        aria-label={`Delete ${tournament.name}`}
-        title={`Delete ${tournament.name}`}
-        className="absolute top-3 right-3 w-10 h-10 inline-flex items-center justify-center rounded-lg text-text-dim hover:text-red-300 hover:bg-red-500/10 transition-colors"
-      >
-        <Trash2 size={16} aria-hidden="true" />
-      </button>
+      {canDelete && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onDelete();
+          }}
+          aria-label={`Delete ${tournament.name}`}
+          title={`Delete ${tournament.name}`}
+          className="absolute top-3 right-3 w-10 h-10 inline-flex items-center justify-center rounded-lg text-text-dim hover:text-red-300 hover:bg-red-500/10 transition-colors"
+        >
+          <Trash2 size={16} aria-hidden="true" />
+        </button>
+      )}
     </div>
   );
 }

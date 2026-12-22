@@ -1,12 +1,14 @@
 import { db } from '@/src/lib/firebase';
-import { collection, query, getDocs, orderBy, where } from 'firebase/firestore';
+import { useAuth } from '@/src/lib/hooks';
+import { collection, query, getDocs, where } from 'firebase/firestore';
 import { useState, useEffect, useMemo } from 'react';
-import { Trophy, MapPin, Calendar, Search, AlertCircle, Users, ArrowRight } from 'lucide-react';
+import { Trophy, MapPin, Calendar, Search, AlertCircle, Users, ArrowRight, Lock } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import Loading from '../components/Loading';
 import StatusBadge from '../components/StatusBadge';
 
 export default function Tournaments() {
+  const { user, isAdmin, loading: authLoading } = useAuth();
   const [tournaments, setTournaments] = useState<any[]>([]);
   const [teamCountsByTournament, setTeamCountsByTournament] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
@@ -14,39 +16,66 @@ export default function Tournaments() {
   const [searchQuery, setSearchQuery] = useState('');
 
   useEffect(() => {
+    if (authLoading) return;
     fetchTournaments();
-  }, []);
+  }, [user, isAdmin, authLoading]);
 
   const fetchTournaments = async () => {
     setLoading(true);
     setError(null);
     try {
-      const q = query(collection(db, 'tournaments'), orderBy('startDate', 'desc'));
-      const querySnapshot = await getDocs(q);
-      const fetchedTournaments = querySnapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+      let fetchedTournaments: any[] = [];
+      if (isAdmin) {
+        const snap = await getDocs(collection(db, 'tournaments'));
+        fetchedTournaments = snap.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+      } else if (!user) {
+        const snap = await getDocs(
+          query(collection(db, 'tournaments'), where('isPublic', '==', true))
+        );
+        fetchedTournaments = snap.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+      } else {
+        const [pubSnap, orgSnap, memberSnap, scorerSnap] = await Promise.all([
+          getDocs(query(collection(db, 'tournaments'), where('isPublic', '==', true))),
+          getDocs(query(collection(db, 'tournaments'), where('organizerId', '==', user.uid))),
+          getDocs(query(collection(db, 'tournaments'), where('memberIds', 'array-contains', user.uid))),
+          getDocs(query(collection(db, 'tournaments'), where('scorerIds', 'array-contains', user.uid))),
+        ]);
+        const byId = new Map<string, any>();
+        [pubSnap, orgSnap, memberSnap, scorerSnap].forEach((snap) => {
+          snap.docs.forEach((doc) => {
+            if (!byId.has(doc.id)) {
+              byId.set(doc.id, { id: doc.id, ...doc.data() });
+            }
+          });
+        });
+        fetchedTournaments = Array.from(byId.values());
+      }
+
+      fetchedTournaments.sort((a: any, b: any) => {
+        const dateA = a.startDate ? new Date(a.startDate).getTime() : 0;
+        const dateB = b.startDate ? new Date(b.startDate).getTime() : 0;
+        return dateB - dateA;
+      });
+
       setTournaments(fetchedTournaments);
 
       if (fetchedTournaments.length > 0) {
-        const ids = fetchedTournaments.map((t) => t.id);
-        const chunks: string[][] = [];
-        for (let i = 0; i < ids.length; i += 10) {
-          chunks.push(ids.slice(i, i + 10));
-        }
-
-        const teamSnaps = await Promise.all(
-          chunks.map((chunk) =>
-            getDocs(query(collection(db, 'teams'), where('tournamentId', 'in', chunk)))
-          )
+        const countsEntries = await Promise.all(
+          fetchedTournaments.map(async (t) => {
+            try {
+              const snap = await getDocs(
+                query(collection(db, 'teams'), where('tournamentId', '==', t.id))
+              );
+              return [t.id, snap.size] as const;
+            } catch {
+              return [t.id, 0] as const;
+            }
+          })
         );
 
         const counts: Record<string, number> = {};
-        teamSnaps.forEach((snap) => {
-          snap.docs.forEach((teamDoc) => {
-            const tId = teamDoc.data().tournamentId;
-            if (tId) {
-              counts[tId] = (counts[tId] || 0) + 1;
-            }
-          });
+        countsEntries.forEach(([tId, count]) => {
+          counts[tId] = count;
         });
         setTeamCountsByTournament(counts);
       } else {
@@ -70,7 +99,7 @@ export default function Tournaments() {
     );
   }, [tournaments, searchQuery]);
 
-  if (loading) return <Loading label="Loading tournaments..." />;
+  if (authLoading || loading) return <Loading label="Loading tournaments..." />;
 
   return (
     <div className="max-w-7xl mx-auto px-4 md:px-6 pt-6 md:pt-8 pb-12 space-y-6">
@@ -129,7 +158,9 @@ export default function Tournaments() {
           <p className="text-sm text-text-dim max-w-sm mx-auto">
             {searchQuery.trim()
               ? 'Try clearing your search or checking a different location.'
-              : 'New tournaments will appear here once they are created.'}
+              : user
+                ? 'Ask your organizer for an invite link'
+                : 'New public tournaments will appear here once they are created.'}
           </p>
         </div>
       ) : (
@@ -166,7 +197,15 @@ export default function Tournaments() {
                     </div>
                   </div>
                 </div>
-                <StatusBadge status={t.status} className="shrink-0" />
+                <div className="flex flex-col items-end gap-1.5 shrink-0">
+                  <StatusBadge status={t.status} />
+                  {!t.isPublic && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium bg-bg-surface text-text-secondary border border-border-main">
+                      <Lock size={10} aria-hidden="true" />
+                      Private
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div className="flex items-center justify-between gap-2 pt-3 border-t border-border-main text-xs text-text-dim">

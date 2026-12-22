@@ -25,9 +25,32 @@
         "location": { "type": "string" },
         "teams": { "type": "array", "items": { "type": "string" } },
         "scorerIds": { "type": "array", "items": { "type": "string" } },
+        "memberIds": { "type": "array", "items": { "type": "string" } },
+        "isPublic": { "type": "boolean" },
         "status": { "type": "string", "enum": ["upcoming", "ongoing", "completed"] }
       },
       "required": ["name", "organizerId", "status"]
+    },
+    "TournamentInviteConfig": {
+      "title": "TournamentInviteConfig",
+      "description": "Private invite link code and enabled state readable only by admin or organizer",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "enabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "enabled"]
+    },
+    "TournamentInviteClaim": {
+      "title": "TournamentInviteClaim",
+      "description": "Proof document written atomically when a user joins a tournament via invite link or team invitation",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "invitationId": { "type": "string" },
+        "claimedAt": { "type": "string", "format": "date-time" }
+      }
     },
     "Team": {
       "title": "Team",
@@ -161,6 +184,14 @@
     "/tournaments/{tournamentId}": {
       "schema": "Tournament",
       "description": "Tournament records"
+    },
+    "/tournaments/{tournamentId}/private/{docId}": {
+      "schema": "TournamentInviteConfig",
+      "description": "Private tournament invite link configuration"
+    },
+    "/tournaments/{tournamentId}/inviteClaims/{claimUid}": {
+      "schema": "TournamentInviteClaim",
+      "description": "Atomic invite redemption claims for adding a user to memberIds"
     },
     "/teams/{teamId}": {
       "schema": "Team",

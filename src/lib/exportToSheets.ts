@@ -6,14 +6,9 @@ async function fetchPlayersByTeamIds(teamIds: string[]): Promise<Map<string, any
   const map = new Map<string, any[]>();
   if (teamIds.length === 0) return map;
 
-  const chunks: string[][] = [];
-  for (let i = 0; i < teamIds.length; i += 10) {
-    chunks.push(teamIds.slice(i, i + 10));
-  }
-
   const snaps = await Promise.all(
-    chunks.map((chunk) =>
-      getDocs(query(collection(db, 'players'), where('teamId', 'in', chunk)))
+    teamIds.map((teamId) =>
+      getDocs(query(collection(db, 'players'), where('teamId', '==', teamId)))
     )
   );
 
