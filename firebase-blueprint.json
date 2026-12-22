@@ -24,6 +24,7 @@
         "endDate": { "type": "string", "format": "date" },
         "location": { "type": "string" },
         "teams": { "type": "array", "items": { "type": "string" } },
+        "scorerIds": { "type": "array", "items": { "type": "string" } },
         "status": { "type": "string", "enum": ["upcoming", "ongoing", "completed"] }
       },
       "required": ["name", "organizerId", "status"]

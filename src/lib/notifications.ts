@@ -73,6 +73,11 @@ export async function sendMatchStartNotifications(match: any, tournamentName: st
           if (scorerId) userIdsToNotify.add(scorerId);
         });
       }
+      if (Array.isArray(tournamentData.scorerIds)) {
+        tournamentData.scorerIds.forEach((scorerId: string) => {
+          if (scorerId) userIdsToNotify.add(scorerId);
+        });
+      }
     }
 
     teamAPlayersSnap?.docs.forEach((d) => {

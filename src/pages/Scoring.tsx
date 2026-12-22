@@ -69,6 +69,7 @@ export default function Scoring() {
   const [balls, setBalls] = useState<any[]>([]);
   const [tournament, setTournament] = useState<any>(null);
   const [isAuthorized, setIsAuthorized] = useState(false);
+  const [canChangeTeams, setCanChangeTeams] = useState(false);
   const [pendingBall, setPendingBall] = useState<{ 
     runs: number, 
     extraType: string | null, 
@@ -204,6 +205,12 @@ export default function Scoring() {
   const updateTeamAssignment = async (teamId: string, teamName: string, type: 'batting' | 'opponent') => {
     const currentMatch = latestMatchRef.current ?? match;
     if (!currentMatch || !id) return;
+    if (!canChangeTeams) {
+      setActionError('Only the tournament organizer or admin can change match teams.');
+      setShowTeamSelector(null);
+      setShowSettings(false);
+      return;
+    }
     if (currentMatch.status === 'completed') {
       setActionError(FINALIZED_MATCH_MESSAGE);
       setShowTeamSelector(null);
@@ -455,7 +462,8 @@ export default function Scoring() {
               highestScore: Math.max(d.highestScore || 0, s.runs),
               centuries: (d.centuries || 0) + (s.runs >= 100 ? 1 : 0),
               halfCenturies: (d.halfCenturies || 0) + (s.runs >= 50 && s.runs < 100 ? 1 : 0),
-              fiveWicketHauls: (d.fiveWicketHauls || 0) + (s.wickets >= 5 ? 1 : 0)
+              fiveWicketHauls: (d.fiveWicketHauls || 0) + (s.wickets >= 5 ? 1 : 0),
+              lastFinalizedMatchId: id
             };
 
             const currentBestStr = d.bestBowlingFigures || "0/999";
@@ -551,7 +559,8 @@ export default function Scoring() {
                 highestScore: Math.max(ud.highestScore || 0, us.highestScore),
                 centuries: (ud.centuries || 0) + us.centuries,
                 halfCenturies: (ud.halfCenturies || 0) + us.halfCenturies,
-                fiveWicketHauls: (ud.fiveWicketHauls || 0) + us.fiveWicketHauls
+                fiveWicketHauls: (ud.fiveWicketHauls || 0) + us.fiveWicketHauls,
+                lastFinalizedMatchId: id
               };
 
               const cBestStr = ud.bestBowlingFigures || "0/999";
@@ -570,26 +579,6 @@ export default function Scoring() {
               }
 
               transaction.update(uRef, uUpdate);
-            } else {
-              const uUpdate: Record<string, any> = {
-                matchesPlayed: us.matchesToAdd,
-                totalRuns: us.runs,
-                totalBallsFaced: us.ballsFaced,
-                totalDismissals: us.isOut ? 1 : 0,
-                totalWickets: us.wickets,
-                totalRunsConceded: us.runsConceded,
-                totalBallsBowled: us.ballsBowled,
-                highestScore: us.highestScore,
-                centuries: us.centuries,
-                halfCenturies: us.halfCenturies,
-                fiveWicketHauls: us.fiveWicketHauls,
-                bestBowlingFigures: `${us.bestWickets}/${us.bestRunsConceded}`,
-                strikeRate: us.ballsFaced > 0 ? Number(((us.runs / us.ballsFaced) * 100).toFixed(2)) : 0,
-                battingAverage: us.runs,
-                economyRate: us.ballsBowled > 0 ? Number(((us.runsConceded / us.ballsBowled) * 6).toFixed(2)) : 0,
-                bowlingAverage: us.wickets > 0 ? Number((us.runsConceded / us.wickets).toFixed(2)) : 0
-              };
-              transaction.set(uRef, uUpdate, { merge: true });
             }
           });
 
@@ -709,23 +698,39 @@ export default function Scoring() {
   }, [id]);
 
   useEffect(() => {
-    if (match?.tournamentId && user) {
-      const fetchTournament = async () => {
-        try {
-          const tSnap = await getDoc(doc(db, 'tournaments', match.tournamentId));
-          if (tSnap.exists()) {
-            const tData = tSnap.data();
-            setTournament(tData);
-            if (isAdmin || userRole === 'scorer' || user.uid === tData.organizerId || (tData.scorers && tData.scorers.includes(user.uid))) {
-              setIsAuthorized(true);
-            }
-          }
-        } catch (err) {
-          console.error("Error checking authorization:", err);
-        }
-      };
-      fetchTournament();
+    if (!match?.tournamentId || !user) {
+      setIsAuthorized(false);
+      setCanChangeTeams(false);
+      return;
     }
+
+    const unsubscribeTournament = onSnapshot(
+      doc(db, 'tournaments', match.tournamentId),
+      (tSnap) => {
+        if (tSnap.exists()) {
+          const tData = tSnap.data();
+          setTournament(tData);
+          const isLegacyOfficial =
+            isAdmin ||
+            userRole === 'scorer' ||
+            user.uid === tData.organizerId ||
+            Boolean(Array.isArray(tData.scorers) && tData.scorers.includes(user.uid));
+          const isPerTournamentScorer = Boolean(
+            Array.isArray(tData.scorerIds) && tData.scorerIds.includes(user.uid)
+          );
+          setIsAuthorized(isLegacyOfficial || isPerTournamentScorer);
+          setCanChangeTeams(isLegacyOfficial);
+        } else {
+          setIsAuthorized(false);
+          setCanChangeTeams(false);
+        }
+      },
+      (err) => {
+        console.error("Error checking authorization:", err);
+      }
+    );
+
+    return () => unsubscribeTournament();
   }, [match?.tournamentId, user, isAdmin, userRole]);
 
   const recordBall = async (
@@ -1628,99 +1633,39 @@ export default function Scoring() {
             <ArrowLeft size={20} />
           </button>
           <div className="flex flex-col relative min-w-0 flex-1" ref={dropdownRef}>
-            {/* Batting Team Combobox */}
-            <div className="relative inline-block text-left min-w-0">
-              <Combobox
-                value={availableTeams.find(t => t.name === currentBatting) || null}
-                onChange={async (team: any) => {
-                  if (team) {
-                    await updateTeamAssignment(team.id, team.name, 'batting');
-                    setDropdownSearch('');
-                  }
-                }}
-              >
-                <div className="relative">
-                  <div className="flex items-center gap-1 min-w-0">
-                    <Combobox.Input
-                      className="bg-transparent border-none outline-none text-sm font-semibold text-amber-300 focus:ring-0 w-full max-w-[160px] sm:max-w-[220px] truncate cursor-pointer placeholder:text-amber-300/50"
-                      onChange={(event) => setDropdownSearch(event.target.value)}
-                      displayValue={(team: any) => team?.name || currentBatting || ''}
-                      placeholder="Batting team"
-                      aria-label="Batting team"
-                    />
-                    <Combobox.Button aria-label="Choose batting team" className="p-0.5 text-amber-300 flex items-center shrink-0">
-                      <ChevronDown size={14} />
-                    </Combobox.Button>
-                  </div>
-
-                  <Combobox.Options className="absolute left-0 mt-1 w-64 max-w-[calc(100vw-2rem)] rounded-xl bg-bg-secondary border border-border-strong shadow-2xl p-2 z-50 flex flex-col gap-1 max-h-56 overflow-y-auto">
-                    {filteredBattingTeams.length === 0 ? (
-                      <div className="py-2 text-center text-xs text-text-dim font-medium">
-                        No teams found
-                      </div>
-                    ) : (
-                      filteredBattingTeams.map((team) => (
-                        <Combobox.Option
-                          key={team.id}
-                          value={team}
-                          className={({ active, selected }) =>
-                            `w-full min-h-[40px] px-3 py-2 rounded-lg text-sm font-medium text-left flex items-center justify-between transition-colors cursor-pointer ${
-                              selected
-                                ? 'bg-brand text-black font-semibold'
-                                : active
-                                ? 'bg-bg-surface text-text-primary'
-                                : 'text-text-secondary'
-                            }`
-                          }
-                        >
-                          {({ selected }) => (
-                            <>
-                              <span className="block truncate">{team.name}</span>
-                              {selected && <Check size={14} className="shrink-0" />}
-                            </>
-                          )}
-                        </Combobox.Option>
-                      ))
-                    )}
-                  </Combobox.Options>
-                </div>
-              </Combobox>
-            </div>
-
-            <div className="flex items-center gap-2 min-w-0">
-              {/* Opponent Team Combobox */}
+            {/* Batting Team */}
+            {canChangeTeams ? (
               <div className="relative inline-block text-left min-w-0">
                 <Combobox
-                  value={availableTeams.find(t => t.name === currentOpponent) || null}
+                  value={availableTeams.find(t => t.name === currentBatting) || null}
                   onChange={async (team: any) => {
                     if (team) {
-                      await updateTeamAssignment(team.id, team.name, 'opponent');
+                      await updateTeamAssignment(team.id, team.name, 'batting');
                       setDropdownSearch('');
                     }
                   }}
                 >
                   <div className="relative">
                     <div className="flex items-center gap-1 min-w-0">
-                      <span className="text-xs text-text-dim shrink-0">vs</span>
                       <Combobox.Input
-                        className="bg-transparent border-none outline-none text-xs font-medium text-text-dim focus:text-text-primary focus:ring-0 w-full max-w-[130px] sm:max-w-[180px] truncate cursor-pointer placeholder:text-text-dim/60"
+                        className="bg-transparent border-none outline-none text-sm font-semibold text-amber-300 focus:ring-0 w-full max-w-[160px] sm:max-w-[220px] truncate cursor-pointer placeholder:text-amber-300/50"
                         onChange={(event) => setDropdownSearch(event.target.value)}
-                        displayValue={(team: any) => team?.name || currentOpponent || ''}
-                        placeholder="Opponent"
-                        aria-label="Opponent team"
+                        displayValue={(team: any) => team?.name || currentBatting || ''}
+                        placeholder="Batting team"
+                        aria-label="Batting team"
                       />
-                      <Combobox.Button aria-label="Choose opponent team" className="p-0.5 text-text-dim flex items-center shrink-0">
-                        <ChevronDown size={12} />
+                      <Combobox.Button aria-label="Choose batting team" className="p-0.5 text-amber-300 flex items-center shrink-0">
+                        <ChevronDown size={14} />
                       </Combobox.Button>
                     </div>
 
                     <Combobox.Options className="absolute left-0 mt-1 w-64 max-w-[calc(100vw-2rem)] rounded-xl bg-bg-secondary border border-border-strong shadow-2xl p-2 z-50 flex flex-col gap-1 max-h-56 overflow-y-auto">
-                      {filteredOpponentTeams.length === 0 ? (
+                      {filteredBattingTeams.length === 0 ? (
                         <div className="py-2 text-center text-xs text-text-dim font-medium">
                           No teams found
                         </div>
                       ) : (
-                        filteredOpponentTeams.map((team) => (
+                        filteredBattingTeams.map((team) => (
                           <Combobox.Option
                             key={team.id}
                             value={team}
@@ -1747,6 +1692,81 @@ export default function Scoring() {
                   </div>
                 </Combobox>
               </div>
+            ) : (
+              <div className="text-sm font-semibold text-amber-300 truncate max-w-[180px] sm:max-w-[240px]">
+                {currentBatting || 'Batting team'}
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 min-w-0">
+              {/* Opponent Team */}
+              {canChangeTeams ? (
+                <div className="relative inline-block text-left min-w-0">
+                  <Combobox
+                    value={availableTeams.find(t => t.name === currentOpponent) || null}
+                    onChange={async (team: any) => {
+                      if (team) {
+                        await updateTeamAssignment(team.id, team.name, 'opponent');
+                        setDropdownSearch('');
+                      }
+                    }}
+                  >
+                    <div className="relative">
+                      <div className="flex items-center gap-1 min-w-0">
+                        <span className="text-xs text-text-dim shrink-0">vs</span>
+                        <Combobox.Input
+                          className="bg-transparent border-none outline-none text-xs font-medium text-text-dim focus:text-text-primary focus:ring-0 w-full max-w-[130px] sm:max-w-[180px] truncate cursor-pointer placeholder:text-text-dim/60"
+                          onChange={(event) => setDropdownSearch(event.target.value)}
+                          displayValue={(team: any) => team?.name || currentOpponent || ''}
+                          placeholder="Opponent"
+                          aria-label="Opponent team"
+                        />
+                        <Combobox.Button aria-label="Choose opponent team" className="p-0.5 text-text-dim flex items-center shrink-0">
+                          <ChevronDown size={12} />
+                        </Combobox.Button>
+                      </div>
+
+                      <Combobox.Options className="absolute left-0 mt-1 w-64 max-w-[calc(100vw-2rem)] rounded-xl bg-bg-secondary border border-border-strong shadow-2xl p-2 z-50 flex flex-col gap-1 max-h-56 overflow-y-auto">
+                        {filteredOpponentTeams.length === 0 ? (
+                          <div className="py-2 text-center text-xs text-text-dim font-medium">
+                            No teams found
+                          </div>
+                        ) : (
+                          filteredOpponentTeams.map((team) => (
+                            <Combobox.Option
+                              key={team.id}
+                              value={team}
+                              className={({ active, selected }) =>
+                                `w-full min-h-[40px] px-3 py-2 rounded-lg text-sm font-medium text-left flex items-center justify-between transition-colors cursor-pointer ${
+                                  selected
+                                    ? 'bg-brand text-black font-semibold'
+                                    : active
+                                    ? 'bg-bg-surface text-text-primary'
+                                    : 'text-text-secondary'
+                                }`
+                              }
+                            >
+                              {({ selected }) => (
+                                <>
+                                  <span className="block truncate">{team.name}</span>
+                                  {selected && <Check size={14} className="shrink-0" />}
+                                </>
+                              )}
+                            </Combobox.Option>
+                          ))
+                        )}
+                      </Combobox.Options>
+                    </div>
+                  </Combobox>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1 min-w-0 text-xs font-medium text-text-dim">
+                  <span className="shrink-0">vs</span>
+                  <span className="truncate max-w-[140px] sm:max-w-[200px]">
+                    {currentOpponent || 'Opponent'}
+                  </span>
+                </div>
+              )}
 
               {matchNumber && (
                 <span className="hidden sm:inline-block text-xs font-semibold text-text-secondary tabular-nums shrink-0">
@@ -2797,29 +2817,44 @@ export default function Scoring() {
               </div>
 
               <div className="overflow-y-auto p-5 space-y-3 flex-1">
-                <button
-                  type="button"
-                  onClick={() => setShowTeamSelector({ type: 'batting' })}
-                  className="w-full min-h-[56px] px-4 py-3 bg-bg-elevated border border-border-main rounded-xl flex items-center justify-between hover:bg-bg-surface transition-colors"
-                >
-                  <div className="flex flex-col items-start min-w-0">
-                    <span className="text-xs text-text-dim">Current batting team</span>
-                    <span className="text-sm font-semibold text-amber-300 truncate">{currentBatting}</span>
-                  </div>
-                  <ChevronDown size={16} className="text-text-secondary shrink-0" />
-                </button>
+                {canChangeTeams ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowTeamSelector({ type: 'batting' })}
+                      className="w-full min-h-[56px] px-4 py-3 bg-bg-elevated border border-border-main rounded-xl flex items-center justify-between hover:bg-bg-surface transition-colors"
+                    >
+                      <div className="flex flex-col items-start min-w-0">
+                        <span className="text-xs text-text-dim">Current batting team</span>
+                        <span className="text-sm font-semibold text-amber-300 truncate">{currentBatting}</span>
+                      </div>
+                      <ChevronDown size={16} className="text-text-secondary shrink-0" />
+                    </button>
 
-                <button
-                  type="button"
-                  onClick={() => setShowTeamSelector({ type: 'opponent' })}
-                  className="w-full min-h-[56px] px-4 py-3 bg-bg-elevated border border-border-main rounded-xl flex items-center justify-between hover:bg-bg-surface transition-colors"
-                >
-                  <div className="flex flex-col items-start min-w-0">
-                    <span className="text-xs text-text-dim">Current bowling team</span>
-                    <span className="text-sm font-semibold text-text-primary truncate">{currentOpponent}</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowTeamSelector({ type: 'opponent' })}
+                      className="w-full min-h-[56px] px-4 py-3 bg-bg-elevated border border-border-main rounded-xl flex items-center justify-between hover:bg-bg-surface transition-colors"
+                    >
+                      <div className="flex flex-col items-start min-w-0">
+                        <span className="text-xs text-text-dim">Current bowling team</span>
+                        <span className="text-sm font-semibold text-text-primary truncate">{currentOpponent}</span>
+                      </div>
+                      <ChevronDown size={16} className="text-text-secondary shrink-0" />
+                    </button>
+                  </>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="w-full px-4 py-3 bg-bg-elevated/60 border border-border-main rounded-xl flex flex-col items-start min-w-0">
+                      <span className="text-xs text-text-dim">Current batting team</span>
+                      <span className="text-sm font-semibold text-amber-300 truncate">{currentBatting}</span>
+                    </div>
+                    <div className="w-full px-4 py-3 bg-bg-elevated/60 border border-border-main rounded-xl flex flex-col items-start min-w-0">
+                      <span className="text-xs text-text-dim">Current bowling team</span>
+                      <span className="text-sm font-semibold text-text-primary truncate">{currentOpponent}</span>
+                    </div>
                   </div>
-                  <ChevronDown size={16} className="text-text-secondary shrink-0" />
-                </button>
+                )}
 
                 <div className="pt-2">
                   {match.currentInnings === 1 && !isMatchCompleted ? (

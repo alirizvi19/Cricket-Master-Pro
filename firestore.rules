@@ -56,9 +56,26 @@ service cloud.firestore {
       return teamExists && isTournamentOfficial(get(/databases/$(database)/documents/teams/$(teamId)).data.get('tournamentId', ''));
     }
 
+    function isTournamentScorerId(tournamentId) {
+      let tournamentPath = /databases/$(database)/documents/tournaments/$(tournamentId);
+      return isSignedIn() &&
+             isValidId(tournamentId) &&
+             exists(tournamentPath) &&
+             get(tournamentPath).data.get('scorerIds', []) is list &&
+             request.auth.uid in get(tournamentPath).data.get('scorerIds', []);
+    }
+
     function isMatchOrganizer(matchId) {
       let matchExists = exists(/databases/$(database)/documents/matches/$(matchId));
       return matchExists && isTournamentOfficial(get(/databases/$(database)/documents/matches/$(matchId)).data.get('tournamentId', ''));
+    }
+
+    function isMatchTournamentScorer(matchId) {
+      let matchPath = /databases/$(database)/documents/matches/$(matchId);
+      return isSignedIn() &&
+             isValidId(matchId) &&
+             exists(matchPath) &&
+             isTournamentScorerId(get(matchPath).data.get('tournamentId', ''));
     }
 
     // --- Validation Blueprints ---
@@ -80,7 +97,21 @@ service cloud.firestore {
              (!('startDate' in data) || data.startDate is string) &&
              (!('endDate' in data) || data.endDate is string) &&
              (!('scorers' in data) || data.scorers is list) &&
+             isValidScorerIds(data) &&
              (!('isPublic' in data) || data.isPublic is bool);
+    }
+
+    function isValidScorerIds(data) {
+      return !('scorerIds' in data) || (
+        data.scorerIds is list &&
+        data.scorerIds.size() <= 100 &&
+        (data.scorerIds.size() == 0 || data.scorerIds[0] is string)
+      );
+    }
+
+    function isValidScorerIdsUpdate() {
+      return !incoming().diff(existing()).affectedKeys().hasAny(['scorerIds']) ||
+             isValidScorerIds(incoming());
     }
 
     function isValidTeam(data) {
@@ -152,8 +183,167 @@ service cloud.firestore {
              (!('bowlerRole' in data) || (data.bowlerRole == null || data.bowlerRole is string)) &&
              (!('bowlerPhotoUrl' in data) || (data.bowlerPhotoUrl == null || data.bowlerPhotoUrl is string)) &&
              (!('currentBowlerId' in data) || (data.currentBowlerId == null || isValidId(data.currentBowlerId))) &&
-             (!('score' in data) || data.score == null || data.score is map) &&
-             (!('battingFirst' in data) || data.battingFirst == null || data.battingFirst in ['teamA', 'teamB']);
+              (!('score' in data) || data.score == null || data.score is map) &&
+              (!('battingFirst' in data) || data.battingFirst == null || data.battingFirst in ['teamA', 'teamB']) &&
+              (!('potmId' in data) || data.potmId == null || isValidId(data.potmId)) &&
+              (!('potmName' in data) || data.potmName == null || (data.potmName is string && data.potmName.size() <= 100)) &&
+              (!('aiSummary' in data) || data.aiSummary == null || (data.aiSummary is string && data.aiSummary.size() <= 20000));
+    }
+
+    function isMatchFinalizeStatKeysOnly() {
+      return incoming().diff(existing()).affectedKeys().hasOnly([
+        'matchesPlayed',
+        'totalRuns',
+        'totalBallsFaced',
+        'totalDismissals',
+        'centuries',
+        'halfCenturies',
+        'highestScore',
+        'totalWickets',
+        'totalRunsConceded',
+        'totalBallsBowled',
+        'fiveWicketHauls',
+        'bestBowlingFigures',
+        'strikeRate',
+        'economyRate',
+        'battingAverage',
+        'bowlingAverage',
+        'lastFinalizedMatchId'
+      ]);
+    }
+
+    function isValidFinalizeStats(data) {
+      return (!('matchesPlayed' in data) || data.matchesPlayed is number) &&
+             (!('totalRuns' in data) || data.totalRuns is number) &&
+             (!('totalBallsFaced' in data) || data.totalBallsFaced is number) &&
+             (!('totalDismissals' in data) || data.totalDismissals is number) &&
+             (!('centuries' in data) || data.centuries is number) &&
+             (!('halfCenturies' in data) || data.halfCenturies is number) &&
+             (!('highestScore' in data) || data.highestScore is number) &&
+             (!('totalWickets' in data) || data.totalWickets is number) &&
+             (!('totalRunsConceded' in data) || data.totalRunsConceded is number) &&
+             (!('totalBallsBowled' in data) || data.totalBallsBowled is number) &&
+             (!('fiveWicketHauls' in data) || data.fiveWicketHauls is number) &&
+             (!('bestBowlingFigures' in data) || (data.bestBowlingFigures is string && data.bestBowlingFigures.size() <= 20)) &&
+             (!('strikeRate' in data) || data.strikeRate is number) &&
+             (!('economyRate' in data) || data.economyRate is number) &&
+             (!('battingAverage' in data) || data.battingAverage is number) &&
+             (!('bowlingAverage' in data) || data.bowlingAverage is number) &&
+             ('lastFinalizedMatchId' in data && isValidId(data.lastFinalizedMatchId));
+    }
+
+    function isAtomicMatchFinalizationByScorerOrOrganizer(matchId) {
+      let matchPath = /databases/$(database)/documents/matches/$(matchId);
+      return isSignedIn() &&
+             isValidId(matchId) &&
+             exists(matchPath) &&
+             get(matchPath).data.get('status', '') in ['live', 'innings_completed'] &&
+             getAfter(matchPath).data.get('status', '') == 'completed' &&
+             (
+               isTournamentScorerId(get(matchPath).data.get('tournamentId', '')) ||
+               isTournamentOrganizer(get(matchPath).data.get('tournamentId', ''))
+             );
+    }
+
+    function isPlayerFinalizeStatsUpdate() {
+      let matchId = incoming().get('lastFinalizedMatchId', '');
+      let matchPath = /databases/$(database)/documents/matches/$(matchId);
+      let teamId = existing().get('teamId', '');
+      let teamPath = /databases/$(database)/documents/teams/$(teamId);
+      return isMatchFinalizeStatKeysOnly() &&
+             isValidFinalizeStats(incoming()) &&
+             isAtomicMatchFinalizationByScorerOrOrganizer(matchId) &&
+             isValidId(teamId) &&
+             exists(teamPath) &&
+             teamId in [get(matchPath).data.get('teamAId', ''), get(matchPath).data.get('teamBId', '')] &&
+             get(teamPath).data.get('tournamentId', '') == get(matchPath).data.get('tournamentId', '');
+    }
+
+    function isUserFinalizeStatsUpdate() {
+      let matchId = incoming().get('lastFinalizedMatchId', '');
+      return isMatchFinalizeStatKeysOnly() &&
+             isValidFinalizeStats(incoming()) &&
+             isAtomicMatchFinalizationByScorerOrOrganizer(matchId);
+    }
+
+    function isValidTournamentScorerMatchUpdate() {
+      let affected = incoming().diff(existing()).affectedKeys();
+      let oldStatus = existing().get('status', '');
+      let newStatus = incoming().get('status', '');
+      return (
+        // Start scheduled match
+        (
+          oldStatus == 'scheduled' &&
+          newStatus == 'live' &&
+          affected.hasOnly([
+            'status',
+            'currentInnings',
+            'isFreeHit',
+            'battingFirst',
+            'currentBattingTeamId',
+            'strikerId',
+            'strikerName',
+            'strikerRole',
+            'strikerPhotoUrl',
+            'nonStrikerId',
+            'nonStrikerName',
+            'nonStrikerRole',
+            'nonStrikerPhotoUrl',
+            'bowlerId',
+            'bowlerName',
+            'bowlerRole',
+            'bowlerPhotoUrl',
+            'strikerRuns',
+            'strikerBalls',
+            'nonStrikerRuns',
+            'nonStrikerBalls'
+          ])
+        ) ||
+        // Score balls, undo, change batters/bowlers, next innings, finalize or end early
+        (
+          oldStatus in ['live', 'innings_completed'] &&
+          newStatus in ['live', 'innings_completed', 'completed'] &&
+          affected.hasOnly([
+            'score',
+            'status',
+            'winnerId',
+            'potmId',
+            'potmName',
+            'currentInnings',
+            'isFreeHit',
+            'battingFirst',
+            'currentBattingTeamId',
+            'battingTeamId',
+            'battingTeamName',
+            'opponentTeamId',
+            'opponentTeamName',
+            'strikerId',
+            'strikerName',
+            'strikerRole',
+            'strikerPhotoUrl',
+            'strikerRuns',
+            'strikerBalls',
+            'nonStrikerId',
+            'nonStrikerName',
+            'nonStrikerRole',
+            'nonStrikerPhotoUrl',
+            'nonStrikerRuns',
+            'nonStrikerBalls',
+            'bowlerId',
+            'bowlerName',
+            'bowlerRole',
+            'bowlerPhotoUrl'
+          ])
+        ) ||
+        // One-time AI summary saved right after finalizing a match
+        (
+          oldStatus == 'completed' &&
+          affected.hasOnly(['aiSummary']) &&
+          !('aiSummary' in existing()) &&
+          incoming().aiSummary is string &&
+          incoming().aiSummary.size() <= 20000
+        )
+      );
     }
 
     function isPlayerProtectedFieldChanged() {
@@ -214,6 +404,7 @@ service cloud.firestore {
               (!('strikerPhotoUrl' in data) || data.strikerPhotoUrl == null || (data.strikerPhotoUrl is string && data.strikerPhotoUrl.size() <= 500000)) &&
               (!('nonStrikerPhotoUrl' in data) || data.nonStrikerPhotoUrl == null || (data.nonStrikerPhotoUrl is string && data.nonStrikerPhotoUrl.size() <= 500000)) &&
               (!('bowlerPhotoUrl' in data) || data.bowlerPhotoUrl == null || (data.bowlerPhotoUrl is string && data.bowlerPhotoUrl.size() <= 500000)) &&
+              (!('nbCountsAsFaced' in data) || data.nbCountsAsFaced is bool) &&
               (!('prevStrikerRuns' in data) || data.prevStrikerRuns is number) &&
               (!('prevStrikerBalls' in data) || data.prevStrikerBalls is number) &&
               (!('prevNonStrikerRuns' in data) || data.prevNonStrikerRuns is number) &&
@@ -387,8 +578,9 @@ service cloud.firestore {
       allow list: if isSignedIn();
       allow create: if isOwner(userId) && isValidUser(incoming()) && incoming().get('role', 'user') == 'user';
       
-      allow update: if (isAdmin() && isValidUserData(incoming())) || 
-                    (isOwner(userId) && isValidUser(incoming()) && incoming().get('role', existing().get('role', 'user')) == existing().get('role', 'user'));
+      allow update: if (isAdmin() && isValidUserData(incoming()) && (request.auth.uid != userId || !incoming().diff(existing()).affectedKeys().hasAny(['role']))) || 
+                    (isOwner(userId) && isValidUser(incoming()) && !incoming().diff(existing()).affectedKeys().hasAny(['role']) && incoming().get('role', existing().get('role', 'user')) == existing().get('role', 'user')) ||
+                    isUserFinalizeStatsUpdate();
       
       allow delete: if isAdmin();
     }
@@ -396,10 +588,12 @@ service cloud.firestore {
     match /tournaments/{tournamentId} {
       allow get: if true;
       allow list: if true;
-      allow create: if isSignedIn() && incoming().organizerId == request.auth.uid;
-      allow update: if isAdmin() ||
+      allow create: if isSignedIn() && incoming().organizerId == request.auth.uid && isValidScorerIds(incoming());
+      allow update: if isValidScorerIdsUpdate() && (
+                    isAdmin() ||
                     isTournamentOrganizer(tournamentId) ||
-                    (isTournamentOfficial(tournamentId) && !incoming().diff(existing()).affectedKeys().hasAny(['organizerId', 'scorers']));
+                    (isTournamentOfficial(tournamentId) && !incoming().diff(existing()).affectedKeys().hasAny(['organizerId', 'scorers', 'scorerIds']))
+                    );
       allow delete: if isAdmin() || isTournamentOrganizer(tournamentId);
     }
 
@@ -422,7 +616,8 @@ service cloud.firestore {
       );
       allow update: if isAdmin() ||
                     isTeamOrganizer(existing().get('teamId', '')) ||
-                    (isOwner(existing().get('userId', '')) && !isPlayerProtectedFieldChanged());
+                    (isOwner(existing().get('userId', '')) && !isPlayerProtectedFieldChanged()) ||
+                    isPlayerFinalizeStatsUpdate();
       allow delete: if isAdmin() || isTeamOrganizer(existing().get('teamId', ''));
     }
 
@@ -430,14 +625,38 @@ service cloud.firestore {
     match /matches/{matchId} {
       allow get, list: if true;
       allow create: if isAdmin() || isTournamentOfficial(incoming().get('tournamentId', ''));
-      allow update: if isAdmin() || isTournamentOfficial(existing().get('tournamentId', ''));
+      allow update: if isAdmin() ||
+                    isTournamentOfficial(existing().get('tournamentId', '')) ||
+                    (
+                      isTournamentScorerId(existing().get('tournamentId', '')) &&
+                      isValidMatch(incoming()) &&
+                      isValidTournamentScorerMatchUpdate()
+                    );
       allow delete: if isAdmin() || isOwner(existing().get('organizerId', '')) || isTournamentOrganizer(existing().get('tournamentId', ''));
 
       match /balls/{ballId} {
         allow get, list: if true;
-        allow create: if (isAdmin() || isMatchOrganizer(matchId)) && isValidBall(incoming());
-        allow update: if (isAdmin() || isMatchOrganizer(matchId)) && isValidBall(incoming());
-        allow delete: if isAdmin() || isMatchOrganizer(matchId);
+        allow create: if (
+          isAdmin() ||
+          isMatchOrganizer(matchId) ||
+          (
+            isMatchTournamentScorer(matchId) &&
+            get(/databases/$(database)/documents/matches/$(matchId)).data.get('status', '') in ['live', 'innings_completed']
+          )
+        ) && isValidBall(incoming());
+        allow update: if (
+          (isAdmin() || isMatchOrganizer(matchId)) && isValidBall(incoming())
+        ) || (
+          isMatchTournamentScorer(matchId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['commentary']) &&
+          isValidBall(incoming())
+        );
+        allow delete: if isAdmin() ||
+                      isMatchOrganizer(matchId) ||
+                      (
+                        isMatchTournamentScorer(matchId) &&
+                        get(/databases/$(database)/documents/matches/$(matchId)).data.get('status', '') in ['live', 'innings_completed']
+                      );
       }
     }
 

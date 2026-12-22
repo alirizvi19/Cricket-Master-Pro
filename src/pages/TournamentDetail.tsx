@@ -59,6 +59,7 @@ import {
   Medal,
   Crown,
   TrendingUp,
+  ShieldCheck,
 } from "lucide-react";
 import { compressAndResizeFile } from "../lib/imageUtils";
 import StatusBadge from "../components/StatusBadge";
@@ -141,6 +142,8 @@ export default function TournamentDetail() {
   const [teams, setTeams] = useState<any[]>([]);
   const [matches, setMatches] = useState<any[]>([]);
   const [usersMap, setUsersMap] = useState<Record<string, any>>({});
+  const [togglingScorerId, setTogglingScorerId] = useState<string | null>(null);
+  const [scorerError, setScorerError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!user) {
@@ -795,7 +798,49 @@ export default function TournamentDetail() {
   };
 
   const isOrganizer = isAdmin || user?.uid === tournament?.organizerId;
-  const isScorer = isOrganizer || userRole === 'scorer' || tournament?.scorers?.includes(user?.uid);
+  const isLegacyScorer =
+    isOrganizer ||
+    userRole === 'scorer' ||
+    Boolean(Array.isArray(tournament?.scorers) && tournament.scorers.includes(user?.uid));
+  const scorerIds: string[] = Array.isArray(tournament?.scorerIds) ? tournament.scorerIds : [];
+  const isTournamentScorer = Boolean(user?.uid && scorerIds.includes(user.uid));
+  const isScorer = isLegacyScorer || isTournamentScorer;
+
+  const handleToggleScorer = async (targetUserId: string) => {
+    if (!id || !isOrganizer || !targetUserId || togglingScorerId) return;
+    const isCurrentlyScorer = scorerIds.includes(targetUserId);
+    if (!isCurrentlyScorer) {
+      const isRegisteredPlayer = mappedTeams.some((t: any) =>
+        (t.fullPlayers || []).some((p: any) => p.userId === targetUserId)
+      );
+      if (!isRegisteredPlayer) {
+        setScorerError("Only a player linked to a user account in this tournament can be assigned as a scorer.");
+        return;
+      }
+    }
+    setScorerError(null);
+    setTogglingScorerId(targetUserId);
+    try {
+      await updateDoc(doc(db, "tournaments", id), {
+        scorerIds: isCurrentlyScorer ? arrayRemove(targetUserId) : arrayUnion(targetUserId),
+      });
+      setTournament((prev: any) => {
+        if (!prev) return prev;
+        const prevList: string[] = Array.isArray(prev.scorerIds) ? prev.scorerIds : [];
+        const nextList = isCurrentlyScorer
+          ? prevList.filter((uid) => uid !== targetUserId)
+          : prevList.includes(targetUserId)
+          ? prevList
+          : [...prevList, targetUserId];
+        return { ...prev, scorerIds: nextList };
+      });
+    } catch (err: any) {
+      console.error("Failed to update tournament scorer:", err);
+      setScorerError("Could not update scorer permission. Please try again.");
+    } finally {
+      setTogglingScorerId(null);
+    }
+  };
 
   return (
     <div className="max-w-7xl mx-auto px-4 md:px-6 pt-5 md:pt-7 pb-12 space-y-6">
@@ -1033,6 +1078,10 @@ export default function TournamentDetail() {
             teams={mappedTeams}
             usersMap={usersMap}
             isOrganizer={isOrganizer}
+            scorerIds={scorerIds}
+            onToggleScorer={isOrganizer ? handleToggleScorer : undefined}
+            togglingScorerId={togglingScorerId}
+            scorerError={scorerError}
             onAddPlayer={fetchTournamentData}
             onAddTeam={() => setShowTeamModal(true)}
             tournamentId={id!}
@@ -1043,7 +1092,8 @@ export default function TournamentDetail() {
           <MatchesSection
             matches={matches}
             teams={mappedTeams}
-            isOrganizer={isScorer}
+            isOrganizer={isLegacyScorer}
+            canScore={isScorer}
             tournamentId={id!}
             onUpdate={fetchTournamentData}
             defaultOvers={tournament.oversPerMatch}
@@ -2136,6 +2186,10 @@ function TeamsSection({
   teams,
   usersMap,
   isOrganizer,
+  scorerIds = [],
+  onToggleScorer,
+  togglingScorerId = null,
+  scorerError = null,
   onAddPlayer,
   onAddTeam,
   tournamentId,
@@ -2144,6 +2198,10 @@ function TeamsSection({
   teams: any[];
   usersMap: Record<string, any>;
   isOrganizer: boolean;
+  scorerIds?: string[];
+  onToggleScorer?: (userId: string) => void;
+  togglingScorerId?: string | null;
+  scorerError?: string | null;
   onAddPlayer: () => void;
   onAddTeam?: () => void;
   tournamentId: string;
@@ -2882,6 +2940,16 @@ function TeamsSection({
         </div>
       </div>
 
+      {scorerError && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-sm flex items-center gap-2"
+        >
+          <AlertTriangle size={16} className="shrink-0" aria-hidden="true" />
+          <span>{scorerError}</span>
+        </div>
+      )}
+
       {isOrganizer && userRequests.filter((r) => r.status === "pending").length > 0 && (
         <div className="bg-brand/5 border border-brand/20 rounded-xl p-4 sm:p-5 space-y-4">
           <div className="flex items-center gap-3">
@@ -3216,6 +3284,11 @@ function TeamsSection({
                                     <Crown size={11} /> Captain
                                   </span>
                                 )}
+                                {fullPlayer.userId && scorerIds.includes(fullPlayer.userId) && (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
+                                    <ShieldCheck size={11} aria-hidden="true" /> Scorer
+                                  </span>
+                                )}
                                 {fullPlayer.totalRuns > 0 && (
                                   <span className="text-xs font-medium text-brand tabular-nums">
                                     R: {fullPlayer.totalRuns}
@@ -3230,6 +3303,27 @@ function TeamsSection({
                             </div>
                           </div>
                           <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                            {isOrganizer && fullPlayer.userId && onToggleScorer && (
+                              <label
+                                onClick={(e) => e.stopPropagation()}
+                                title={
+                                  scorerIds.includes(fullPlayer.userId)
+                                    ? "Remove tournament scorer role"
+                                    : "Allow this player to score matches in this tournament"
+                                }
+                                className="min-h-[40px] px-2.5 flex items-center gap-1.5 rounded-lg text-xs font-medium text-text-secondary hover:text-emerald-300 hover:bg-bg-elevated transition-colors cursor-pointer select-none"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={scorerIds.includes(fullPlayer.userId)}
+                                  disabled={togglingScorerId === fullPlayer.userId}
+                                  onChange={() => onToggleScorer(fullPlayer.userId)}
+                                  aria-label={`Assign ${fullPlayer.name} as tournament scorer`}
+                                  className="w-4 h-4 accent-emerald-500 rounded cursor-pointer disabled:opacity-50"
+                                />
+                                <span className="hidden sm:inline">Scorer</span>
+                              </label>
+                            )}
                             {isOrganizer && (
                               <label
                                 className="hidden sm:flex min-w-[36px] min-h-[36px] hover:text-brand hover:bg-bg-elevated transition-colors cursor-pointer rounded-lg items-center justify-center text-text-secondary"
@@ -5818,6 +5912,7 @@ function MatchesSection({
   matches,
   teams,
   isOrganizer,
+  canScore,
   tournamentId,
   onUpdate,
   defaultOvers,
@@ -5826,11 +5921,13 @@ function MatchesSection({
   matches: any[];
   teams: any[];
   isOrganizer: boolean;
+  canScore?: boolean;
   tournamentId: string;
   onUpdate: () => void;
   defaultOvers?: number;
   tournamentName?: string;
 }) {
+  const allowScore = canScore ?? isOrganizer;
   const [showMatchModal, setShowMatchModal] = useState(false);
   const [showPlayoffsModal, setShowPlayoffsModal] = useState(false);
   const [qualifiersCount, setQualifiersCount] = useState<number>(4);
@@ -6625,7 +6722,7 @@ function MatchesSection({
                   )}
                 </button>
               )}
-              {isOrganizer && match.status === "scheduled" && (
+              {allowScore && match.status === "scheduled" && (
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
@@ -6645,12 +6742,12 @@ function MatchesSection({
                     {awaitingFinalization ? (
                       <>
                         <Check size={15} />{" "}
-                        {isOrganizer ? "Finalize match" : "View result"}
+                        {allowScore ? "Finalize match" : "View result"}
                       </>
                     ) : (
                       <>
                         <Play size={15} fill="currentColor" />{" "}
-                        {isOrganizer ? "Resume scoring" : "View live score"}
+                        {allowScore ? "Resume scoring" : "View live score"}
                       </>
                     )}
                   </Link>
@@ -6675,7 +6772,7 @@ function MatchesSection({
                   )}
                 </div>
               )}
-              {match.status === "scheduled" && !isOrganizer && (
+              {match.status === "scheduled" && !allowScore && (
                 <div className="w-full min-h-[44px] flex items-center justify-center bg-bg-main border border-border-main rounded-lg text-sm text-text-secondary">
                   Scheduled
                 </div>
