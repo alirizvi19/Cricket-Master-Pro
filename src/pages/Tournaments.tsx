@@ -1,5 +1,5 @@
 import { db } from '@/src/lib/firebase';
-import { collection, query, getDocs, orderBy } from 'firebase/firestore';
+import { collection, query, getDocs, orderBy, where } from 'firebase/firestore';
 import { useState, useEffect, useMemo } from 'react';
 import { Trophy, MapPin, Calendar, Search, AlertCircle, Users, ArrowRight } from 'lucide-react';
 import { Link } from 'react-router-dom';
@@ -8,6 +8,7 @@ import StatusBadge from '../components/StatusBadge';
 
 export default function Tournaments() {
   const [tournaments, setTournaments] = useState<any[]>([]);
+  const [teamCountsByTournament, setTeamCountsByTournament] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -22,7 +23,35 @@ export default function Tournaments() {
     try {
       const q = query(collection(db, 'tournaments'), orderBy('startDate', 'desc'));
       const querySnapshot = await getDocs(q);
-      setTournaments(querySnapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })));
+      const fetchedTournaments = querySnapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+      setTournaments(fetchedTournaments);
+
+      if (fetchedTournaments.length > 0) {
+        const ids = fetchedTournaments.map((t) => t.id);
+        const chunks: string[][] = [];
+        for (let i = 0; i < ids.length; i += 10) {
+          chunks.push(ids.slice(i, i + 10));
+        }
+
+        const teamSnaps = await Promise.all(
+          chunks.map((chunk) =>
+            getDocs(query(collection(db, 'teams'), where('tournamentId', 'in', chunk)))
+          )
+        );
+
+        const counts: Record<string, number> = {};
+        teamSnaps.forEach((snap) => {
+          snap.docs.forEach((teamDoc) => {
+            const tId = teamDoc.data().tournamentId;
+            if (tId) {
+              counts[tId] = (counts[tId] || 0) + 1;
+            }
+          });
+        });
+        setTeamCountsByTournament(counts);
+      } else {
+        setTeamCountsByTournament({});
+      }
     } catch (err) {
       console.error(err);
       setError('Could not load tournaments. Please try again.');
@@ -148,7 +177,8 @@ export default function Tournaments() {
                   </span>
                   <span className="inline-flex items-center gap-1.5 tabular-nums">
                     <Users size={13} aria-hidden="true" />
-                    {t.teams?.length || 0} {(t.teams?.length || 0) === 1 ? 'team' : 'teams'}
+                    {teamCountsByTournament[t.id] || 0}{' '}
+                    {(teamCountsByTournament[t.id] || 0) === 1 ? 'team' : 'teams'}
                   </span>
                 </div>
                 <span className="inline-flex items-center gap-1 font-medium text-text-secondary group-hover:text-brand transition-colors">
