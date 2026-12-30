@@ -7755,7 +7755,7 @@ function MatchesSection({
       <AnimatePresence>
         {offlineStartConfirm && (
           <div
-            className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm"
+            className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm"
             onClick={() => setOfflineStartConfirm(null)}
             role="alertdialog"
             aria-modal="true"
