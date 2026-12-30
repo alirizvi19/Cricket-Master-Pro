@@ -3,8 +3,9 @@ import { db, handleFirestoreError, OperationType } from "@/src/lib/firebase";
 import { useAuth } from "@/src/lib/hooks";
 import { sendMatchStartNotifications } from "@/src/lib/notifications";
 import { sortAndNumberMatches, getMatchNumberMap } from "@/src/lib/matchOrder";
-import { getMatchResultText, isMatchAwaitingFinalization } from "@/src/lib/matchResult";
-import { countsAsBallFaced, isLegalBall, pluralize, formatOversLabel } from "@/src/lib/ballStats";
+import { getInningsTeams, getMatchResultText, isMatchAwaitingFinalization } from "@/src/lib/matchResult";
+import { countsAsBallFaced, getBallOverIndex, isLegalBall, pluralize, formatOversLabel } from "@/src/lib/ballStats";
+import { computeStandings, oversToBalls } from "@/src/lib/standings";
 import {
   doc,
   getDoc,
@@ -2621,64 +2622,7 @@ function StandingsSection({
   const [movedUpTeams, setMovedUpTeams] = useState<{ [teamId: string]: boolean }>({});
 
   const standings = useMemo(
-    () =>
-      teams.map((team) => {
-        const teamMatches = matches.filter(
-          (m) =>
-            m.status === "completed" &&
-            (m.teamAId === team.id || m.teamBId === team.id)
-        );
-        const won = teamMatches.filter((m) => m.winnerId === team.id).length;
-        const lost = teamMatches.filter(
-          (m) => m.winnerId && m.winnerId !== team.id && m.winnerId !== "tie"
-        ).length;
-        const tied = teamMatches.filter((m) => m.winnerId === "tie").length;
-
-        let totalRunsScored = 0;
-        let totalOversFaced = 0;
-        let totalRunsConceded = 0;
-        let totalOversBowled = 0;
-
-        teamMatches.forEach((m) => {
-          const isTeamA = m.teamAId === team.id;
-          const ownScore = isTeamA ? m.score.teamA : m.score.teamB;
-          const oppScore = isTeamA ? m.score.teamB : m.score.teamA;
-          const maxOvers = m.maxOvers || 20;
-
-          totalRunsScored += ownScore.runs || 0;
-          totalRunsConceded += oppScore.runs || 0;
-
-          if (ownScore.wickets >= 10) {
-            totalOversFaced += maxOvers;
-          } else {
-            totalOversFaced +=
-              Math.floor(ownScore.overs) + ((ownScore.overs % 1) * 10) / 6;
-          }
-
-          if (oppScore.wickets >= 10) {
-            totalOversBowled += maxOvers;
-          } else {
-            totalOversBowled +=
-              Math.floor(oppScore.overs) + ((oppScore.overs % 1) * 10) / 6;
-          }
-        });
-
-        const nrrValue =
-          totalOversFaced > 0 && totalOversBowled > 0
-            ? totalRunsScored / totalOversFaced -
-              totalRunsConceded / totalOversBowled
-            : 0;
-
-        return {
-          ...team,
-          played: teamMatches.length,
-          won,
-          lost,
-          tied,
-          points: won * 2 + tied * 1,
-          nrr: nrrValue,
-        };
-      }),
+    () => computeStandings(teams, matches),
     [teams, matches]
   );
 
@@ -5445,106 +5389,218 @@ function MatchDetailsModal({
     "scorecard" | "stats" | "summary" | "timeline" | "players"
   >("scorecard");
 
+  const inningsTeams = getInningsTeams(match);
+
+  const isSamePerson = (
+    idA?: string | null,
+    nameA?: string | null,
+    idB?: string | null,
+    nameB?: string | null,
+  ) => {
+    if (idA && idB) return idA === idB;
+    const a = (nameA || "").trim().toLowerCase();
+    const b = (nameB || "").trim().toLowerCase();
+    return Boolean(a && b && a === b);
+  };
+
+  const formatDismissal = (ball: any): string => {
+    const bowlerName = ball.bowlerName || "Unknown";
+    const fielderName = (ball.fielderName || "").trim();
+    const wType = (ball.wicketType || "").trim().toLowerCase();
+
+    if (wType === "run out" || wType === "runout" || wType === "run_out") {
+      return fielderName ? `run out (${fielderName})` : "run out";
+    }
+    if (
+      wType === "c & b" ||
+      wType === "c&b" ||
+      wType === "caught and bowled" ||
+      wType === "caught & bowled"
+    ) {
+      return `c & b ${bowlerName}`;
+    }
+    if (wType === "caught" || wType === "c") {
+      if (
+        fielderName &&
+        isSamePerson(ball.fielderId, fielderName, ball.bowlerId, ball.bowlerName)
+      ) {
+        return `c & b ${bowlerName}`;
+      }
+      return fielderName ? `c ${fielderName} b ${bowlerName}` : `caught b ${bowlerName}`;
+    }
+    if (wType === "stumped" || wType === "st") {
+      return fielderName ? `st ${fielderName} b ${bowlerName}` : `st b ${bowlerName}`;
+    }
+    if (wType === "bowled" || wType === "b") {
+      return `b ${bowlerName}`;
+    }
+    if (wType === "hit wicket" || wType === "hitwicket" || wType === "hit_wicket") {
+      return `hit wicket b ${bowlerName}`;
+    }
+    return wType ? `${wType} b ${bowlerName}` : `b ${bowlerName}`;
+  };
+
+  const isBowlerExemptExtra = (extraType?: string | null) =>
+    extraType === "bye" ||
+    extraType === "b" ||
+    extraType === "lb" ||
+    extraType === "legbye";
+
   // Aggregation logic for individual stats
   const getInningsStats = (innings: number) => {
     const inningsBalls = balls.filter((b) => b.innings === innings);
-    const batsmenMap: Record<string, any> = {};
-    const bowlersMap: Record<string, any> = {};
+    const batsmenMap = new Map<string, any>();
+    const bowlersMap = new Map<string, any>();
+    const oversMap = new Map<number, any[]>();
+    const extras = { total: 0, b: 0, lb: 0, w: 0, nb: 0 };
+    const fallOfWickets: string[] = [];
 
-    inningsBalls.forEach((ball) => {
-      // Batting Stats
-      const strikerId = ball.strikerId || "unknown_bat";
-      if (!batsmenMap[strikerId]) {
-        batsmenMap[strikerId] = {
-          id: strikerId,
-          name: ball.strikerName || "Unknown",
-          photoUrl: ball.strikerPhotoUrl || null,
+    let runningRuns = 0;
+    let runningWickets = 0;
+    let runningLegalBalls = 0;
+
+    const ensureBatter = (id: string, name?: string | null, photoUrl?: string | null) => {
+      if (!batsmenMap.has(id)) {
+        batsmenMap.set(id, {
+          id,
+          name: name || "Unknown",
+          photoUrl: photoUrl || null,
           runs: 0,
           balls: 0,
           fours: 0,
           sixes: 0,
           out: false,
           dismissal: "",
-        };
+        });
+      }
+      return batsmenMap.get(id);
+    };
+
+    inningsBalls.forEach((ball, idx) => {
+      // Batting order: register striker first, then non-striker (even if they haven't faced a ball)
+      const strikerId = ball.strikerId || "unknown_bat";
+      const striker = ensureBatter(strikerId, ball.strikerName, ball.strikerPhotoUrl);
+      if (ball.nonStrikerId) {
+        ensureBatter(ball.nonStrikerId, ball.nonStrikerName, ball.nonStrikerPhotoUrl);
       }
 
       if (countsAsBallFaced(ball)) {
-        batsmenMap[strikerId].balls += 1;
+        striker.balls += 1;
       }
 
       // Batsman runs (exclude extras for their personal tally)
-      batsmenMap[strikerId].runs += ball.runs || 0;
-      if (ball.runs === 4) batsmenMap[strikerId].fours += 1;
-      if (ball.runs === 6) batsmenMap[strikerId].sixes += 1;
+      striker.runs += ball.runs || 0;
+      if (ball.runs === 4) striker.fours += 1;
+      if (ball.runs === 6) striker.sixes += 1;
+
+      // Extras breakdown
+      const extraRuns = ball.extra || 0;
+      if (extraRuns > 0 || ball.extraType) {
+        extras.total += extraRuns;
+        if (ball.extraType === "b" || ball.extraType === "bye") extras.b += extraRuns;
+        if (ball.extraType === "lb" || ball.extraType === "legbye") extras.lb += extraRuns;
+        if (ball.extraType === "wd" || ball.extraType === "wide") extras.w += extraRuns;
+        if (ball.extraType === "nb") extras.nb += extraRuns;
+      }
+
+      // Team running totals for fall of wickets
+      runningRuns += (ball.runs || 0) + extraRuns;
+      if (isLegalBall(ball)) {
+        runningLegalBalls += 1;
+      }
 
       if (ball.isWicket) {
         const outId = ball.outBatsmanId || strikerId;
-        const outName = ball.outBatsmanId === ball.nonStrikerId ? ball.nonStrikerName : ball.strikerName;
-        const outPhotoUrl = ball.outBatsmanId === ball.nonStrikerId ? ball.nonStrikerPhotoUrl : ball.strikerPhotoUrl;
-        if (!batsmenMap[outId]) {
-          batsmenMap[outId] = {
-            id: outId,
-            name: outName || "Unknown",
-            photoUrl: outPhotoUrl || null,
-            runs: 0,
-            balls: 0,
-            fours: 0,
-            sixes: 0,
-            out: false,
-            dismissal: "",
-          };
-        }
-        batsmenMap[outId].out = true;
-        if (ball.wicketType === "run out") {
-          batsmenMap[outId].dismissal = ball.fielderName
-            ? `run out (${ball.fielderName})`
-            : `run out`;
-        } else {
-          batsmenMap[outId].dismissal = ball.wicketType
-            ? `b ${ball.bowlerName} (${ball.wicketType})`
-            : `b ${ball.bowlerName}`;
-        }
+        const isNonStrikerOut =
+          Boolean(ball.outBatsmanId) && ball.outBatsmanId === ball.nonStrikerId;
+        const outBatter = ensureBatter(
+          outId,
+          isNonStrikerOut ? ball.nonStrikerName : ball.strikerName,
+          isNonStrikerOut ? ball.nonStrikerPhotoUrl : ball.strikerPhotoUrl,
+        );
+        outBatter.out = true;
+        outBatter.dismissal = formatDismissal(ball);
+
+        runningWickets += 1;
+        const overStr = `${Math.floor(runningLegalBalls / 6)}.${runningLegalBalls % 6}`;
+        fallOfWickets.push(`${runningWickets}-${runningRuns} (${outBatter.name}, ${overStr} ov)`);
       }
 
-      // Bowling Stats
+      // Bowling Stats (insertion order = order first bowled)
       const bowlerId = ball.bowlerId || "unknown_bowl";
-      if (!bowlersMap[bowlerId]) {
-        bowlersMap[bowlerId] = {
+      if (!bowlersMap.has(bowlerId)) {
+        bowlersMap.set(bowlerId, {
           id: bowlerId,
           name: ball.bowlerName || "Unknown",
           photoUrl: ball.bowlerPhotoUrl || null,
           balls: 0,
+          maidens: 0,
           runs: 0,
           wickets: 0,
           dots: 0,
+          wides: 0,
+          noBalls: 0,
           fours: 0,
           sixes: 0,
-        };
+        });
       }
+      const bowler = bowlersMap.get(bowlerId);
 
       if (isLegalBall(ball)) {
-        bowlersMap[bowlerId].balls += 1;
+        bowler.balls += 1;
+      }
+      if (ball.extraType === "wd" || ball.extraType === "wide") {
+        bowler.wides += 1;
+      }
+      if (ball.extraType === "nb") {
+        bowler.noBalls += 1;
       }
 
-      // Runs conceded: Includes extras except byes/leg-byes
-      if (ball.extraType !== "bye" && ball.extraType !== "b" && ball.extraType !== "lb" && ball.extraType !== "legbye") {
-        const totalConceded = (ball.runs || 0) + (ball.extra || 0);
-        bowlersMap[bowlerId].runs += totalConceded;
-        if (totalConceded === 0) bowlersMap[bowlerId].dots += 1;
-        if (ball.runs === 4) bowlersMap[bowlerId].fours += 1;
-        if (ball.runs === 6) bowlersMap[bowlerId].sixes += 1;
+      // Runs conceded: includes extras except byes/leg-byes
+      if (!isBowlerExemptExtra(ball.extraType)) {
+        const totalConceded = (ball.runs || 0) + extraRuns;
+        bowler.runs += totalConceded;
+        if (totalConceded === 0) bowler.dots += 1;
+        if (ball.runs === 4) bowler.fours += 1;
+        if (ball.runs === 6) bowler.sixes += 1;
       }
 
       if (ball.isWicket && ball.wicketType !== "run out") {
-        bowlersMap[bowlerId].wickets += 1;
+        bowler.wickets += 1;
+      }
+
+      // Group deliveries by over index for maiden calculation
+      const computedOver = getBallOverIndex(ball);
+      const overIdx = computedOver !== undefined ? computedOver : Math.floor(idx / 6);
+      if (!oversMap.has(overIdx)) {
+        oversMap.set(overIdx, []);
+      }
+      oversMap.get(overIdx)!.push(ball);
+    });
+
+    // Maiden = complete over (6 legal balls) by the same bowler conceding 0 runs (excluding byes/leg-byes)
+    oversMap.forEach((overBalls) => {
+      const legalBalls = overBalls.filter((b) => isLegalBall(b));
+      if (legalBalls.length !== 6) return;
+      const firstBowlerId = legalBalls[0].bowlerId || "unknown_bowl";
+      const sameBowler = legalBalls.every(
+        (b) => (b.bowlerId || "unknown_bowl") === firstBowlerId,
+      );
+      if (!sameBowler) return;
+      const conceded = overBalls
+        .filter((b) => (b.bowlerId || "unknown_bowl") === firstBowlerId && !isBowlerExemptExtra(b.extraType))
+        .reduce((sum, b) => sum + (b.runs || 0) + (b.extra || 0), 0);
+      if (conceded === 0 && bowlersMap.has(firstBowlerId)) {
+        bowlersMap.get(firstBowlerId).maidens += 1;
       }
     });
 
     return {
-      batsmen: Object.values(batsmenMap).sort((a, b) => b.runs - a.runs),
-      bowlers: Object.values(bowlersMap).sort(
-        (a, b) => b.wickets - a.wickets || a.runs - b.runs,
-      ),
+      batsmen: Array.from(batsmenMap.values()),
+      bowlers: Array.from(bowlersMap.values()),
+      extras,
+      fallOfWickets,
+      totalLegalBalls: runningLegalBalls,
     };
   };
 
@@ -5604,6 +5660,7 @@ function MatchDetailsModal({
   };
 
   const getMatchStats = () => {
+    const [inn1Team, inn2Team] = getInningsTeams(match);
     const stats = {
       teamA: {
         dots: 0,
@@ -5622,7 +5679,8 @@ function MatchDetailsModal({
     };
 
     balls.forEach((ball) => {
-      const team = ball.innings === 1 ? stats.teamA : stats.teamB;
+      const teamKey = ball.innings === 1 ? inn1Team.key : inn2Team.key;
+      const team = stats[teamKey];
       if (ball.runs === 0 && !ball.extraType) team.dots += 1;
       if (ball.runs === 4) team.fours += 1;
       if (ball.runs === 6) team.sixes += 1;
@@ -5753,29 +5811,28 @@ function MatchDetailsModal({
                     </motion.div>
                   )}
 
-                  {[
-                    {
-                      name: match.teamAName,
-                      score: match.score.teamA,
-                      innings: 1,
-                    },
-                    {
-                      name: match.teamBName,
-                      score: match.score.teamB,
-                      innings: 2,
-                    },
-                  ].map((t, i) => {
-                    const { batsmen, bowlers } = getInningsStats(t.innings);
-                    const inningsBalls = balls.filter(
-                      (b) => b.innings === t.innings,
-                    );
-                    const extras = inningsBalls.reduce(
-                      (acc, b) => acc + (b.extra || 0),
-                      0,
-                    );
+                  {inningsTeams.map((t) => {
+                    const { batsmen, bowlers, extras, fallOfWickets, totalLegalBalls } = getInningsStats(t.innings);
 
                     if (batsmen.length === 0 && bowlers.length === 0)
                       return null;
+
+                    const teamDoc = teams.find((tm: any) => tm.id === t.teamId);
+                    const squad =
+                      (teamDoc?.fullPlayers?.length ? teamDoc.fullPlayers : teamDoc?.players) || [];
+                    const battedIds = new Set(batsmen.map((b: any) => b.id));
+                    const didNotBat = squad.filter(
+                      (p: any) => p?.id && !battedIds.has(p.id),
+                    );
+                    const isInProgress =
+                      match.status === "live" && (match.currentInnings || 1) === t.innings;
+                    const totalBalls = oversToBalls(t.score.overs) || totalLegalBalls;
+                    const runRate =
+                      totalBalls > 0
+                        ? ((t.score.runs || 0) / (totalBalls / 6)).toFixed(2)
+                        : "0.00";
+                    const targetRuns = (inningsTeams[0].score.runs || 0) + 1;
+                    const targetOvers = match.maxOvers || defaultOvers;
 
                     return (
                       <div key={`innings-${t.innings}`} className="space-y-5">
@@ -5784,8 +5841,14 @@ function MatchDetailsModal({
                             <div className="text-xs font-semibold text-brand mb-0.5">
                               Innings {t.innings}
                             </div>
-                            <h3 className="text-xl sm:text-2xl font-bold text-text-primary truncate">
+                            <h3 className="text-xl sm:text-2xl font-bold text-text-primary">
                               {t.name}
+                              {t.innings === 2 && (
+                                <span className="ml-2 text-sm sm:text-base font-medium text-text-secondary tabular-nums whitespace-nowrap">
+                                  (T: {targetRuns} {targetRuns === 1 ? "run" : "runs"}
+                                  {targetOvers ? ` from ${targetOvers} ov` : ""})
+                                </span>
+                              )}
                             </h3>
                           </div>
                           <div className="text-right shrink-0">
@@ -5853,15 +5916,44 @@ function MatchDetailsModal({
                                       Extras
                                     </td>
                                     <td colSpan={5} className="py-2.5 px-3 text-right text-text-primary tabular-nums">
-                                      {extras}{" "}
+                                      {extras.total}{" "}
                                       <span className="text-text-secondary font-normal ml-1">
-                                        (WD, NB, B, LB)
+                                        (b {extras.b}, lb {extras.lb}, w {extras.w}, nb {extras.nb})
+                                      </span>
+                                    </td>
+                                  </tr>
+                                  <tr className="text-xs font-bold bg-bg-elevated/70">
+                                    <td className="py-2.5 px-3 text-text-primary">
+                                      Total
+                                    </td>
+                                    <td colSpan={5} className="py-2.5 px-3 text-right text-text-primary tabular-nums">
+                                      {t.score.runs}/{t.score.wickets}{" "}
+                                      <span className="text-text-secondary font-normal ml-1">
+                                        ({t.score.overs} ov, RR {runRate})
                                       </span>
                                     </td>
                                   </tr>
                                 </tbody>
                               </table>
                             </div>
+                            {didNotBat.length > 0 && (
+                              <div className="text-xs text-text-secondary px-1 leading-relaxed">
+                                <span className="font-semibold text-text-primary">
+                                  {isInProgress ? "Yet to bat:" : "Did not bat:"}
+                                </span>{" "}
+                                {didNotBat.map((p: any) => p.name).join(", ")}
+                              </div>
+                            )}
+                            {fallOfWickets.length > 0 && (
+                              <div className="text-xs text-text-secondary px-1 leading-relaxed">
+                                <span className="font-semibold text-text-primary">
+                                  Fall of wickets:
+                                </span>{" "}
+                                <span className="tabular-nums">
+                                  {fallOfWickets.join(", ")}
+                                </span>
+                              </div>
+                            )}
                           </div>
 
                           {/* Bowling Card */}
@@ -5870,7 +5962,7 @@ function MatchDetailsModal({
                               Bowling
                             </div>
                             <div className="overflow-x-auto no-scrollbar rounded-lg border border-border-main bg-bg-main/40">
-                              <table className="w-full min-w-[400px] text-left">
+                              <table className="w-full min-w-[500px] text-left">
                                 <thead>
                                   <tr className="text-xs font-semibold text-text-secondary border-b border-border-main">
                                     <th className="py-2.5 px-3">Bowler</th>
@@ -5878,6 +5970,9 @@ function MatchDetailsModal({
                                     <th className="py-2.5 px-2 text-right">M</th>
                                     <th className="py-2.5 px-2 text-right">R</th>
                                     <th className="py-2.5 px-2 text-right">W</th>
+                                    <th className="py-2.5 px-2 text-right">0s</th>
+                                    <th className="py-2.5 px-2 text-right">WD</th>
+                                    <th className="py-2.5 px-2 text-right">NB</th>
                                     <th className="py-2.5 px-3 text-right">Econ</th>
                                   </tr>
                                 </thead>
@@ -5893,13 +5988,22 @@ function MatchDetailsModal({
                                           {overs}
                                         </td>
                                         <td className="py-2.5 px-2 text-right text-text-secondary tabular-nums">
-                                          {Math.floor(b.dots / 6)}
+                                          {b.maidens}
                                         </td>
                                         <td className="py-2.5 px-2 text-right font-medium text-text-primary tabular-nums">
                                           {b.runs}
                                         </td>
                                         <td className="py-2.5 px-2 text-right font-bold text-brand tabular-nums">
                                           {b.wickets}
+                                        </td>
+                                        <td className="py-2.5 px-2 text-right text-text-secondary tabular-nums">
+                                          {b.dots}
+                                        </td>
+                                        <td className="py-2.5 px-2 text-right text-text-secondary tabular-nums">
+                                          {b.wides}
+                                        </td>
+                                        <td className="py-2.5 px-2 text-right text-text-secondary tabular-nums">
+                                          {b.noBalls}
                                         </td>
                                         <td className="py-2.5 px-3 text-right text-text-secondary tabular-nums">
                                           {b.balls > 0
@@ -5926,10 +6030,10 @@ function MatchDetailsModal({
                     <MatchAnalyticsChart balls={balls} match={match} />
                   </Suspense>
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                    {[
-                      { name: match.teamAName, stats: getMatchStats().teamA },
-                      { name: match.teamBName, stats: getMatchStats().teamB },
-                    ].map((t, idx) => (
+                    {inningsTeams.map((t) => ({
+                      name: t.name,
+                      stats: getMatchStats()[t.key],
+                    })).map((t, idx) => (
                       <div key={idx} className="space-y-4">
                         <h3 className="text-lg font-bold text-text-primary border-b border-border-main pb-2">
                           {t.name}
@@ -6217,28 +6321,41 @@ function MatchDetailsModal({
                         })()}
 
                         {(() => {
-                          let cumA = 0;
-                          let cumB = 0;
-                          const overData: Record<number, any> = {};
-                          balls.forEach((b) => {
-                            const o = Math.floor(b.overs || 0);
-                            if (!overData[o])
-                              overData[o] = {
-                                over: o + 1,
-                                teamA: cumA,
-                                teamB: cumB,
-                              };
-                            if (b.innings === 1) {
-                              cumA += (b.runs || 0) + (b.extra || 0);
-                              overData[o].teamA = cumA;
-                            } else {
-                              cumB += (b.runs || 0) + (b.extra || 0);
-                              overData[o].teamB = cumB;
-                            }
+                          const [inn1Info, inn2Info] = inningsTeams;
+                          const inn1Balls = balls.filter((b) => b.innings === 1);
+                          const inn2Balls = balls.filter((b) => b.innings === 2);
+                          const overRuns1: Record<number, number> = {};
+                          const overRuns2: Record<number, number> = {};
+
+                          inn1Balls.forEach((b, idx) => {
+                            const oRaw = getBallOverIndex(b);
+                            const o = oRaw !== undefined ? oRaw : Math.floor(idx / 6);
+                            overRuns1[o] = (overRuns1[o] || 0) + (b.runs || 0) + (b.extra || 0);
                           });
-                          const chartData = Object.values(overData).sort(
-                            (a: any, b: any) => a.over - b.over,
-                          );
+                          inn2Balls.forEach((b, idx) => {
+                            const oRaw = getBallOverIndex(b);
+                            const o = oRaw !== undefined ? oRaw : Math.floor(idx / 6);
+                            overRuns2[o] = (overRuns2[o] || 0) + (b.runs || 0) + (b.extra || 0);
+                          });
+
+                          const keys1 = Object.keys(overRuns1).map(Number);
+                          const keys2 = Object.keys(overRuns2).map(Number);
+                          const maxInn1Over = keys1.length > 0 ? Math.max(...keys1) : -1;
+                          const maxInn2Over = keys2.length > 0 ? Math.max(...keys2) : -1;
+                          const maxOver = Math.max(maxInn1Over, maxInn2Over, 0);
+
+                          let cum1 = 0;
+                          let cum2 = 0;
+                          const chartData: { over: number; teamA?: number; teamB?: number }[] = [];
+                          for (let o = 0; o <= maxOver; o++) {
+                            cum1 += overRuns1[o] || 0;
+                            cum2 += overRuns2[o] || 0;
+                            chartData.push({
+                              over: o + 1,
+                              teamA: o <= maxInn1Over ? cum1 : undefined,
+                              teamB: o <= maxInn2Over ? cum2 : undefined,
+                            });
+                          }
 
                           return (
                             <div className="bg-bg-main border border-border-main rounded-xl p-4 h-[340px] flex flex-col min-w-0">
@@ -6248,8 +6365,8 @@ function MatchDetailsModal({
                               <Suspense fallback={<Loading label="Loading chart..." />}>
                                 <WormChart
                                   chartData={chartData}
-                                  teamAName={match.teamAName || "Team A"}
-                                  teamBName={match.teamBName || "Team B"}
+                                  teamAName={inn1Info.name}
+                                  teamBName={inn2Info.name}
                                 />
                               </Suspense>
                             </div>
@@ -6265,34 +6382,39 @@ function MatchDetailsModal({
                 <div className="space-y-6">
                   {balls.length > 0 ? (
                     <div className="space-y-8">
-                      {[1, 2].reverse().map((inn) => {
+                      {[...inningsTeams].reverse().map((innTeam) => {
+                        const inn = innTeam.innings;
                         const innBalls = balls.filter((b) => b.innings === inn);
                         if (innBalls.length === 0) return null;
 
-                        const overs: any[] = [];
+                        const oversMap: Record<number, any[]> = {};
                         innBalls.forEach((ball, idx) => {
+                          const computedOver = getBallOverIndex(ball);
                           const overNum =
-                            ball.over !== undefined
-                              ? ball.over
+                            computedOver !== undefined
+                              ? computedOver
                               : Math.floor(idx / 6);
-                          if (!overs[overNum]) overs[overNum] = [];
-                          overs[overNum].push(ball);
+                          if (!oversMap[overNum]) oversMap[overNum] = [];
+                          oversMap[overNum].push(ball);
                         });
+                        const sortedOverNums = Object.keys(oversMap)
+                          .map(Number)
+                          .sort((a, b) => b - a);
 
                         return (
                           <div key={inn} className="space-y-3">
                             <div className="sticky top-0 z-10 bg-bg-secondary/95 backdrop-blur-sm py-2 border-b border-brand/25">
                               <div className="text-xs font-semibold text-brand">
-                                Innings {inn} timeline
+                                Innings {inn} · {innTeam.name}
                               </div>
                             </div>
                             <div className="space-y-3">
-                              {overs
-                                .slice()
-                                .reverse()
-                                .map((overBalls, overIdx) => (
+                              {sortedOverNums.map((overNum) => {
+                                const overBalls = oversMap[overNum];
+                                let legalCount = 0;
+                                return (
                                   <div
-                                    key={overIdx}
+                                    key={overNum}
                                     className="bg-bg-main border border-border-main rounded-xl p-4"
                                   >
                                     <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -6302,7 +6424,7 @@ function MatchDetailsModal({
                                             Ov
                                           </span>
                                           <span className="text-base leading-tight">
-                                            {overs.length - 1 - overIdx}
+                                            {overNum}
                                           </span>
                                         </div>
                                         <div>
@@ -6325,42 +6447,48 @@ function MatchDetailsModal({
                                       </div>
                                       <div className="flex gap-2 overflow-x-auto pb-1 no-scrollbar">
                                         {overBalls.map(
-                                          (ball: any, bIdx: number) => (
-                                            <div
-                                              key={bIdx}
-                                              className="flex flex-col items-center gap-1 shrink-0"
-                                            >
+                                          (ball: any, bIdx: number) => {
+                                            if (isLegalBall(ball)) {
+                                              legalCount += 1;
+                                            }
+                                            return (
                                               <div
-                                                className={`w-10 h-10 rounded-full flex items-center justify-center text-xs font-bold tabular-nums ${
-                                                  ball.isWicket
-                                                    ? "bg-red-500 text-white"
-                                                    : ball.runs >= 4
-                                                      ? "bg-brand text-black"
-                                                      : ball.extraType
-                                                        ? "bg-blue-500 text-white"
-                                                        : "bg-bg-elevated text-text-primary border border-border-strong"
-                                                }`}
-                                                title={`${ball.strikerName} faced ${ball.bowlerName}${ball.extraType ? ` (${ball.extraType})` : ""}`}
+                                                key={bIdx}
+                                                className="flex flex-col items-center gap-1 shrink-0"
                                               >
-                                                {ball.isWicket
-                                                  ? "W"
-                                                  : ball.extraType
-                                                    ? ball.extraType.toUpperCase()
-                                                    : ball.runs || 0}
+                                                <div
+                                                  className={`w-10 h-10 rounded-full flex items-center justify-center text-xs font-bold tabular-nums ${
+                                                    ball.isWicket
+                                                      ? "bg-red-500 text-white"
+                                                      : ball.runs >= 4
+                                                        ? "bg-brand text-black"
+                                                        : ball.extraType
+                                                          ? "bg-blue-500 text-white"
+                                                          : "bg-bg-elevated text-text-primary border border-border-strong"
+                                                  }`}
+                                                  title={`${ball.strikerName} faced ${ball.bowlerName}${ball.extraType ? ` (${ball.extraType})` : ""}`}
+                                                >
+                                                  {ball.isWicket
+                                                    ? "W"
+                                                    : ball.extraType
+                                                      ? ball.extraType.toUpperCase()
+                                                      : ball.runs || 0}
+                                                </div>
+                                                <div className="text-xs text-text-secondary text-center leading-tight max-w-[56px] truncate">
+                                                  {ball.strikerName?.split(" ")[0]}
+                                                </div>
+                                                <span className="text-xs font-medium text-brand tabular-nums leading-none">
+                                                  {overNum}.{legalCount}
+                                                </span>
                                               </div>
-                                              <div className="text-xs text-text-secondary text-center leading-tight max-w-[56px] truncate">
-                                                {ball.strikerName?.split(" ")[0]}
-                                              </div>
-                                              <span className="text-xs font-medium text-brand tabular-nums leading-none">
-                                                .{bIdx + 1}
-                                              </span>
-                                            </div>
-                                          ),
+                                            );
+                                          },
                                         )}
                                       </div>
                                     </div>
                                   </div>
-                                ))}
+                                );
+                              })}
                             </div>
                           </div>
                         );
@@ -6691,6 +6819,7 @@ function MatchesSection({
   const [matchDate, setMatchDate] = useState("");
   const [matchTime, setMatchTime] = useState("");
   const [maxOvers, setMaxOvers] = useState(defaultOvers?.toString() || "20");
+  const [matchStage, setMatchStage] = useState<"league" | "playoff">("league");
   const [matchError, setMatchError] = useState("");
 
   const [autoVenue, setAutoVenue] = useState("");
@@ -6864,57 +6993,7 @@ function MatchesSection({
 
     try {
       // 1. Calculate Standings
-      const standings = teams.map((team) => {
-        const teamMatches = matches.filter(
-          (m) =>
-            m.status === "completed" &&
-            (m.teamAId === team.id || m.teamBId === team.id),
-        );
-        const won = teamMatches.filter((m) => m.winnerId === team.id).length;
-        
-        let totalRunsScored = 0;
-        let totalOversFaced = 0;
-        let totalRunsConceded = 0;
-        let totalOversBowled = 0;
-
-        teamMatches.forEach((m) => {
-          const isTeamA = m.teamAId === team.id;
-          const ownScore = isTeamA ? m.score.teamA : m.score.teamB;
-          const oppScore = isTeamA ? m.score.teamB : m.score.teamA;
-          const maxOvers = m.maxOvers || 20;
-
-          totalRunsScored += ownScore.runs || 0;
-          totalRunsConceded += oppScore.runs || 0;
-
-          if (ownScore.wickets >= 10) {
-            totalOversFaced += maxOvers;
-          } else {
-            totalOversFaced += Math.floor(ownScore.overs) + (ownScore.overs % 1) * 10 / 6;
-          }
-
-          if (oppScore.wickets >= 10) {
-            totalOversBowled += maxOvers;
-          } else {
-            totalOversBowled += Math.floor(oppScore.overs) + (oppScore.overs % 1) * 10 / 6;
-          }
-        });
-
-        const runRateFor = totalOversFaced > 0 ? totalRunsScored / totalOversFaced : 0;
-        const runRateAgainst = totalOversBowled > 0 ? totalRunsConceded / totalOversBowled : 0;
-        const nrr = runRateFor - runRateAgainst;
-
-        return {
-          id: team.id,
-          name: team.name,
-          points: won * 2,
-          nrr: Number(nrr.toFixed(3)),
-        };
-      });
-
-      standings.sort((a, b) => {
-        if (b.points !== a.points) return b.points - a.points;
-        return b.nrr - a.nrr;
-      });
+      const standings = computeStandings(teams, matches);
 
       const getShiftedDate = (baseDateStr: string, daysToAdd: number) => {
         if (!baseDateStr) return "";
@@ -6938,7 +7017,12 @@ function MatchesSection({
       };
 
       const batchBaseMs = Date.now();
-      const createScheduledMatch = async (team1: any, team2: any, matchIdx: number) => {
+      const createScheduledMatch = async (
+        team1: any,
+        team2: any,
+        matchIdx: number,
+        stage: "league" | "playoff",
+      ) => {
         if (!team1?.id || !team2?.id || team1.id === team2.id) {
           throw new Error("A match must have two different teams.");
         }
@@ -6958,6 +7042,7 @@ function MatchesSection({
           matchDate: finalDate,
           matchTime: autoTime || "",
           status: "scheduled",
+          stage,
           maxOvers: Number(maxOvers),
           currentInnings: 1,
           isFreeHit: false,
@@ -6994,15 +7079,16 @@ function MatchesSection({
             const teamAUnit = targetTeams[i];
             const teamBUnit = targetTeams[j];
 
-            // Prevent duplicating existing matches
+            // Prevent duplicating existing league matches (ignore playoff matches)
             const exists = matches.some(
               (m) =>
-                (m.teamAId === teamAUnit.id && m.teamBId === teamBUnit.id) ||
-                (m.teamAId === teamBUnit.id && m.teamBId === teamAUnit.id)
+                m.stage !== "playoff" &&
+                ((m.teamAId === teamAUnit.id && m.teamBId === teamBUnit.id) ||
+                  (m.teamAId === teamBUnit.id && m.teamBId === teamAUnit.id))
             );
 
             if (!exists) {
-              await createScheduledMatch(teamAUnit, teamBUnit, scheduleCreated);
+              await createScheduledMatch(teamAUnit, teamBUnit, scheduleCreated, "league");
               scheduleCreated++;
             }
           }
@@ -7018,19 +7104,19 @@ function MatchesSection({
         }
 
         if (qualifiersCount === 2) {
-          await createScheduledMatch(topTeams[0], topTeams[1], 0);
+          await createScheduledMatch(topTeams[0], topTeams[1], 0, "playoff");
         } else if (qualifiersCount === 3) {
-          await createScheduledMatch(topTeams[1], topTeams[2], 0);
+          await createScheduledMatch(topTeams[1], topTeams[2], 0, "playoff");
         } else if (qualifiersCount === 4) {
-          await createScheduledMatch(topTeams[0], topTeams[3], 0);
-          await createScheduledMatch(topTeams[1], topTeams[2], 1);
+          await createScheduledMatch(topTeams[0], topTeams[3], 0, "playoff");
+          await createScheduledMatch(topTeams[1], topTeams[2], 1, "playoff");
         } else if (qualifiersCount === 5) {
-          await createScheduledMatch(topTeams[3], topTeams[4], 0);
+          await createScheduledMatch(topTeams[3], topTeams[4], 0, "playoff");
         } else if (qualifiersCount === 8) {
-          await createScheduledMatch(topTeams[0], topTeams[7], 0);
-          await createScheduledMatch(topTeams[1], topTeams[6], 1);
-          await createScheduledMatch(topTeams[2], topTeams[5], 2);
-          await createScheduledMatch(topTeams[3], topTeams[4], 3);
+          await createScheduledMatch(topTeams[0], topTeams[7], 0, "playoff");
+          await createScheduledMatch(topTeams[1], topTeams[6], 1, "playoff");
+          await createScheduledMatch(topTeams[2], topTeams[5], 2, "playoff");
+          await createScheduledMatch(topTeams[3], topTeams[4], 3, "playoff");
         }
 
         setShowPlayoffsModal(false);
@@ -7066,6 +7152,7 @@ function MatchesSection({
         matchDate,
         matchTime,
         status: "scheduled",
+        stage: matchStage,
         maxOvers: Number(maxOvers),
         currentInnings: 1,
         isFreeHit: false,
@@ -7075,6 +7162,7 @@ function MatchesSection({
         },
         createdAt: new Date().toISOString(),
       });
+      setMatchStage("league");
       setShowMatchModal(false);
       onUpdate();
     } catch (err) {
@@ -7251,6 +7339,11 @@ function MatchesSection({
                 <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-bg-elevated text-text-primary border border-border-strong tabular-nums">
                   {match.matchLabel}
                 </span>
+                {match.stage === "playoff" && (
+                  <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-purple-500/15 text-purple-300 border border-purple-500/30">
+                    Final / playoff
+                  </span>
+                )}
                 <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${
                   awaitingFinalization
                     ? "bg-amber-500/15 text-amber-400 border-amber-500/30"
@@ -7899,6 +7992,25 @@ function MatchesSection({
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-text-secondary block">
+                    Match type
+                  </label>
+                  <div className="relative">
+                    <select
+                      value={matchStage}
+                      onChange={(e) => setMatchStage(e.target.value as "league" | "playoff")}
+                      className="w-full min-h-[44px] pl-3.5 pr-10 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand appearance-none cursor-pointer"
+                    >
+                      <option value="league" className="bg-bg-secondary">League</option>
+                      <option value="playoff" className="bg-bg-secondary">Final or playoff</option>
+                    </select>
+                    <ChevronDown
+                      size={16}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-secondary block">
                     Venue
                   </label>
                   <input
@@ -8008,16 +8120,20 @@ function MatchesSection({
                     }
                   };
 
-                  let winnerId = null;
+                  let winnerId: string = "tie";
                   if (targetScore.teamA.runs > targetScore.teamB.runs) {
                     winnerId = tA;
                   } else if (targetScore.teamB.runs > targetScore.teamA.runs) {
                     winnerId = tB;
                   }
 
+                  const stageValue =
+                    (e.target as any).stage?.value === "playoff" ? "playoff" : "league";
+
                   await updateDoc(doc(db, "matches", editCompletedMatch.id), {
                     score: targetScore,
                     winnerId: winnerId,
+                    stage: stageValue,
                   });
                   onUpdate();
                   setEditCompletedMatch(null);
@@ -8036,6 +8152,25 @@ function MatchesSection({
                     {matchError}
                   </div>
                 )}
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-text-secondary block">
+                    Match type
+                  </label>
+                  <div className="relative">
+                    <select
+                      name="stage"
+                      defaultValue={editCompletedMatch.stage === "playoff" ? "playoff" : "league"}
+                      className="w-full min-h-[44px] pl-3.5 pr-10 bg-bg-elevated border border-border-strong rounded-lg text-sm text-text-primary outline-none focus:border-brand appearance-none cursor-pointer"
+                    >
+                      <option value="league" className="bg-bg-secondary">League</option>
+                      <option value="playoff" className="bg-bg-secondary">Final or playoff</option>
+                    </select>
+                    <ChevronDown
+                      size={16}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-secondary"
+                    />
+                  </div>
+                </div>
                 <div className="space-y-2.5">
                   <h3 className="text-sm font-semibold text-brand">{editCompletedMatch.teamAName}</h3>
                   <div className="grid grid-cols-3 gap-2.5">

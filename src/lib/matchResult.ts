@@ -5,12 +5,47 @@ export interface MatchLike {
   teamBName?: string;
   battingFirst?: 'teamA' | 'teamB' | string | null;
   status?: string;
+  stage?: 'league' | 'playoff' | string | null;
   currentInnings?: number;
   maxOvers?: number;
   score?: {
     teamA?: { runs?: number; wickets?: number; overs?: number };
     teamB?: { runs?: number; wickets?: number; overs?: number };
   };
+}
+
+export interface InningsTeamInfo {
+  innings: 1 | 2;
+  key: 'teamA' | 'teamB';
+  teamId?: string;
+  name: string;
+  score: { runs: number; wickets: number; overs: number };
+}
+
+export function getInningsTeams(
+  match: MatchLike | null | undefined,
+): [InningsTeamInfo, InningsTeamInfo] {
+  const firstKey: 'teamA' | 'teamB' = match?.battingFirst === 'teamB' ? 'teamB' : 'teamA';
+  const secondKey: 'teamA' | 'teamB' = firstKey === 'teamA' ? 'teamB' : 'teamA';
+
+  const makeEntry = (innings: 1 | 2, key: 'teamA' | 'teamB'): InningsTeamInfo => {
+    const rawScore = match?.score?.[key];
+    return {
+      innings,
+      key,
+      teamId: key === 'teamA' ? match?.teamAId : match?.teamBId,
+      name:
+        (key === 'teamA' ? match?.teamAName : match?.teamBName) ||
+        (key === 'teamA' ? 'Team A' : 'Team B'),
+      score: {
+        runs: rawScore?.runs || 0,
+        wickets: rawScore?.wickets || 0,
+        overs: rawScore?.overs || 0,
+      },
+    };
+  };
+
+  return [makeEntry(1, firstKey), makeEntry(2, secondKey)];
 }
 
 export interface TeamLike {

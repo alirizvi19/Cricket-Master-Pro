@@ -12,11 +12,14 @@ import {
 } from "recharts";
 import { TrendingUp, Award, Shield, AlertCircle } from "lucide-react";
 import MeasuredChartContainer from "./MeasuredChartContainer";
-import { pluralize } from "@/src/lib/ballStats";
+import { getBallOverIndex, pluralize } from "@/src/lib/ballStats";
+import { getInningsTeams } from "@/src/lib/matchResult";
 
 interface Ball {
   innings: number;
   over?: number;
+  ballNum?: number;
+  extraType?: string | null;
   runs: number;
   extra?: number;
   isWicket: boolean;
@@ -26,8 +29,11 @@ interface Ball {
 }
 
 interface Match {
+  teamAId?: string;
+  teamBId?: string;
   teamAName: string;
   teamBName: string;
+  battingFirst?: "teamA" | "teamB" | string | null;
   score: {
     teamA: { runs: number; wickets: number; overs: number };
     teamB: { runs: number; wickets: number; overs: number };
@@ -41,6 +47,7 @@ interface MatchAnalyticsChartProps {
 
 export default function MatchAnalyticsChart({ balls, match }: MatchAnalyticsChartProps) {
   const [chartMode, setChartMode] = useState<"over" | "cumulative">("over");
+  const [inn1Team, inn2Team] = getInningsTeams(match);
 
   const analytics = useMemo(() => {
     const inn1Balls = (balls || []).filter((b) => b.innings === 1);
@@ -49,7 +56,8 @@ export default function MatchAnalyticsChart({ balls, match }: MatchAnalyticsChar
     const getOversData = (innBalls: Ball[]) => {
       const oversMap: Record<number, { runs: number; wickets: number; balls: Ball[] }> = {};
       innBalls.forEach((ball, idx) => {
-        const overNum = ball.over !== undefined ? ball.over : Math.floor(idx / 6);
+        const computedOver = getBallOverIndex(ball);
+        const overNum = computedOver !== undefined ? computedOver : Math.floor(idx / 6);
         if (!oversMap[overNum]) {
           oversMap[overNum] = { runs: 0, wickets: 0, balls: [] };
         }
@@ -64,60 +72,71 @@ export default function MatchAnalyticsChart({ balls, match }: MatchAnalyticsChar
 
     const inn1Overs = getOversData(inn1Balls);
     const inn2Overs = getOversData(inn2Balls);
-    const maxOver = Math.max(
-      ...Object.keys(inn1Overs).map(Number),
-      ...Object.keys(inn2Overs).map(Number),
-      0
-    );
+    const inn1OverKeys = Object.keys(inn1Overs).map(Number);
+    const inn2OverKeys = Object.keys(inn2Overs).map(Number);
+    const maxInn1Over = inn1OverKeys.length > 0 ? Math.max(...inn1OverKeys) : -1;
+    const maxInn2Over = inn2OverKeys.length > 0 ? Math.max(...inn2OverKeys) : -1;
+    const maxOver = Math.max(maxInn1Over, maxInn2Over, 0);
 
     const chartData: any[] = [];
-    let teamACumulative = 0;
-    let teamBCumulative = 0;
+    let inn1Cumulative = 0;
+    let inn2Cumulative = 0;
 
     for (let i = 0; i <= maxOver; i++) {
       const inn1Over = inn1Overs[i];
       const inn2Over = inn2Overs[i];
 
-      const teamARuns = inn1Over !== undefined ? inn1Over.runs : inn1Balls.length > 0 && i < Object.keys(inn1Overs).length ? 0 : null;
-      const teamAWickets = inn1Over !== undefined ? inn1Over.wickets : inn1Balls.length > 0 && i < Object.keys(inn1Overs).length ? 0 : null;
-      if (inn1Over) teamACumulative += inn1Over.runs;
+      const hasInn1 = inn1Balls.length > 0 && i <= maxInn1Over;
+      const inn1Runs = inn1Over !== undefined ? inn1Over.runs : hasInn1 ? 0 : null;
+      const inn1Wickets = inn1Over !== undefined ? inn1Over.wickets : hasInn1 ? 0 : null;
+      if (inn1Over) inn1Cumulative += inn1Over.runs;
 
-      const teamBRuns = inn2Over !== undefined ? inn2Over.runs : inn2Balls.length > 0 && i < Object.keys(inn2Overs).length ? 0 : null;
-      const teamBWickets = inn2Over !== undefined ? inn2Over.wickets : inn2Balls.length > 0 && i < Object.keys(inn2Overs).length ? 0 : null;
-      if (inn2Over) teamBCumulative += inn2Over.runs;
+      const hasInn2 = inn2Balls.length > 0 && i <= maxInn2Over;
+      const inn2Runs = inn2Over !== undefined ? inn2Over.runs : hasInn2 ? 0 : null;
+      const inn2Wickets = inn2Over !== undefined ? inn2Over.wickets : hasInn2 ? 0 : null;
+      if (inn2Over) inn2Cumulative += inn2Over.runs;
 
       chartData.push({
         overIndex: i,
         overNumber: i + 1,
         overLabel: `Over ${i + 1}`,
-        teamARuns: teamARuns !== null ? teamARuns : undefined,
-        teamAWickets: teamAWickets !== null ? teamAWickets : undefined,
-        teamACumulative: inn1Balls.length > 0 && i < Object.keys(inn1Overs).length ? teamACumulative : undefined,
-        teamBRuns: teamBRuns !== null ? teamBRuns : undefined,
-        teamBWickets: teamBWickets !== null ? teamBWickets : undefined,
-        teamBCumulative: inn2Balls.length > 0 && i < Object.keys(inn2Overs).length ? teamBCumulative : undefined,
+        inn1Runs: inn1Runs !== null ? inn1Runs : undefined,
+        inn1Wickets: inn1Wickets !== null ? inn1Wickets : undefined,
+        inn1Cumulative: hasInn1 ? inn1Cumulative : undefined,
+        inn2Runs: inn2Runs !== null ? inn2Runs : undefined,
+        inn2Wickets: inn2Wickets !== null ? inn2Wickets : undefined,
+        inn2Cumulative: hasInn2 ? inn2Cumulative : undefined,
       });
     }
 
-    const maxOverScoreTeamA = Math.max(...Object.values(inn1Overs).map((o) => o.runs), 0);
-    const maxOverScoreTeamB = Math.max(...Object.values(inn2Overs).map((o) => o.runs), 0);
-    const topOverTeamA = Object.keys(inn1Overs).find((k) => inn1Overs[Number(k)].runs === maxOverScoreTeamA);
-    const topOverTeamB = Object.keys(inn2Overs).find((k) => inn2Overs[Number(k)].runs === maxOverScoreTeamB);
+    const maxOverScoreInn1 = Math.max(...Object.values(inn1Overs).map((o) => o.runs), 0);
+    const maxOverScoreInn2 = Math.max(...Object.values(inn2Overs).map((o) => o.runs), 0);
+    const topOverInn1 = Object.keys(inn1Overs).find((k) => inn1Overs[Number(k)].runs === maxOverScoreInn1);
+    const topOverInn2 = Object.keys(inn2Overs).find((k) => inn2Overs[Number(k)].runs === maxOverScoreInn2);
 
     let maxBestOverRuns = 0;
-    let bestOverInfo: { overIndex: number; teamKey: "teamA" | "teamB" } | null = null;
+    let bestOverInfo: { overIndex: number; inningsKey: "inn1" | "inn2" } | null = null;
     chartData.forEach((entry) => {
-      if (entry.teamARuns !== undefined && entry.teamARuns > maxBestOverRuns) {
-        maxBestOverRuns = entry.teamARuns;
-        bestOverInfo = { overIndex: entry.overIndex, teamKey: "teamA" };
+      if (entry.inn1Runs !== undefined && entry.inn1Runs > maxBestOverRuns) {
+        maxBestOverRuns = entry.inn1Runs;
+        bestOverInfo = { overIndex: entry.overIndex, inningsKey: "inn1" };
       }
-      if (entry.teamBRuns !== undefined && entry.teamBRuns > maxBestOverRuns) {
-        maxBestOverRuns = entry.teamBRuns;
-        bestOverInfo = { overIndex: entry.overIndex, teamKey: "teamB" };
+      if (entry.inn2Runs !== undefined && entry.inn2Runs > maxBestOverRuns) {
+        maxBestOverRuns = entry.inn2Runs;
+        bestOverInfo = { overIndex: entry.overIndex, inningsKey: "inn2" };
       }
     });
 
-    return { inn1Balls, inn2Balls, chartData, maxOverScoreTeamA, maxOverScoreTeamB, topOverTeamA, topOverTeamB, bestOverInfo };
+    return {
+      inn1Balls,
+      inn2Balls,
+      chartData,
+      maxOverScoreInn1,
+      maxOverScoreInn2,
+      topOverInn1,
+      topOverInn2,
+      bestOverInfo,
+    };
   }, [balls]);
 
   if (!balls || balls.length === 0) {
@@ -132,7 +151,16 @@ export default function MatchAnalyticsChart({ balls, match }: MatchAnalyticsChar
     );
   }
 
-  const { inn1Balls, inn2Balls, chartData, maxOverScoreTeamA, maxOverScoreTeamB, topOverTeamA, topOverTeamB, bestOverInfo } = analytics;
+  const {
+    inn1Balls,
+    inn2Balls,
+    chartData,
+    maxOverScoreInn1,
+    maxOverScoreInn2,
+    topOverInn1,
+    topOverInn2,
+    bestOverInfo,
+  } = analytics;
 
   const CustomTooltip = ({ active, payload, label }: any) => {
     if (active && payload && payload.length) {
@@ -140,46 +168,46 @@ export default function MatchAnalyticsChart({ balls, match }: MatchAnalyticsChar
         <div className="bg-bg-secondary border border-border-strong p-3.5 rounded-lg shadow-xl">
           <p className="text-xs font-semibold text-text-secondary mb-2">Over {label}</p>
           <div className="space-y-2">
-            {payload.some((p: any) => p.dataKey === "teamARuns" || p.dataKey === "teamACumulative") && (
+            {payload.some((p: any) => p.dataKey === "inn1Runs" || p.dataKey === "inn1Cumulative") && (
               <div className="flex items-center justify-between gap-6 min-w-[160px]">
                 <div className="flex items-center gap-2">
                   <div className="w-2.5 h-2.5 rounded-full bg-brand" />
                   <span className="text-xs font-medium text-text-primary max-w-[110px] truncate">
-                    {match.teamAName}
+                    {inn1Team.name}
                   </span>
                 </div>
                 <div className="text-right tabular-nums">
                   <span className="text-xs font-semibold text-amber-300">
                     {chartMode === "over"
-                      ? pluralize(payload.find((p: any) => p.dataKey === "teamARuns")?.value || 0, "run")
-                      : `${payload.find((p: any) => p.dataKey === "teamACumulative")?.value || 0} total`}
+                      ? pluralize(payload.find((p: any) => p.dataKey === "inn1Runs")?.value || 0, "run")
+                      : `${payload.find((p: any) => p.dataKey === "inn1Cumulative")?.value || 0} total`}
                   </span>
                   {chartMode === "over" && (
                     <span className="text-xs text-text-dim block">
-                      {pluralize(chartData[label - 1]?.teamAWickets || 0, "wkt")}
+                      {pluralize(chartData[label - 1]?.inn1Wickets || 0, "wkt")}
                     </span>
                   )}
                 </div>
               </div>
             )}
 
-            {payload.some((p: any) => p.dataKey === "teamBRuns" || p.dataKey === "teamBCumulative") && (
+            {payload.some((p: any) => p.dataKey === "inn2Runs" || p.dataKey === "inn2Cumulative") && (
               <div className="flex items-center justify-between gap-6 border-t border-border-main pt-2">
                 <div className="flex items-center gap-2">
                   <div className="w-2.5 h-2.5 rounded-full bg-sky-400" />
                   <span className="text-xs font-medium text-text-primary max-w-[110px] truncate">
-                    {match.teamBName}
+                    {inn2Team.name}
                   </span>
                 </div>
                 <div className="text-right tabular-nums">
                   <span className="text-xs font-semibold text-sky-300">
                     {chartMode === "over"
-                      ? pluralize(payload.find((p: any) => p.dataKey === "teamBRuns")?.value || 0, "run")
-                      : `${payload.find((p: any) => p.dataKey === "teamBCumulative")?.value || 0} total`}
+                      ? pluralize(payload.find((p: any) => p.dataKey === "inn2Runs")?.value || 0, "run")
+                      : `${payload.find((p: any) => p.dataKey === "inn2Cumulative")?.value || 0} total`}
                   </span>
                   {chartMode === "over" && (
                     <span className="text-xs text-text-dim block">
-                      {pluralize(chartData[label - 1]?.teamBWickets || 0, "wkt")}
+                      {pluralize(chartData[label - 1]?.inn2Wickets || 0, "wkt")}
                     </span>
                   )}
                 </div>
@@ -192,14 +220,14 @@ export default function MatchAnalyticsChart({ balls, match }: MatchAnalyticsChar
     return null;
   };
 
-  const renderCustomWicketLabel = (props: any, teamKey: "teamAWickets" | "teamBWickets") => {
+  const renderCustomWicketLabel = (props: any, inningsKey: "inn1Wickets" | "inn2Wickets") => {
     const { x, y, width, index } = props;
     if (index === undefined) return null;
-    const wickets = chartData[index]?.[teamKey];
+    const wickets = chartData[index]?.[inningsKey];
 
     if (wickets && wickets > 0) {
       return (
-        <g key={`wicket-pin-${teamKey}-${index}`}>
+        <g key={`wicket-pin-${inningsKey}-${index}`}>
           <line x1={x + width / 2} y1={y} x2={x + width / 2} y2={y - 12} stroke="#ef4444" strokeWidth="1.5" />
           <circle cx={x + width / 2} cy={y - 12} r="7" fill="#ef4444" />
           <text
@@ -218,15 +246,15 @@ export default function MatchAnalyticsChart({ balls, match }: MatchAnalyticsChar
     return null;
   };
 
-  const renderTrophyBadge = (props: any, teamKey: "teamA" | "teamB") => {
+  const renderTrophyBadge = (props: any, inningsKey: "inn1" | "inn2") => {
     const { x, y, width, index } = props;
     if (index === undefined || !bestOverInfo) return null;
 
-    if (bestOverInfo.overIndex === index && bestOverInfo.teamKey === teamKey) {
+    if (bestOverInfo.overIndex === index && bestOverInfo.inningsKey === inningsKey) {
       const cx = x + width / 2;
       const cy = y - 16;
       return (
-        <g key={`trophy-${teamKey}-${index}`} className="pointer-events-none select-none">
+        <g key={`trophy-${inningsKey}-${index}`} className="pointer-events-none select-none">
           <line x1={cx} y1={y} x2={cx} y2={cy} stroke="#f59e0b" strokeWidth="1.5" />
           <circle cx={cx} cy={cy} r="7.5" fill="#161b26" stroke="#f59e0b" strokeWidth="1.5" />
           <text x={cx} y={cy + 3} fill="#f59e0b" fontSize="9" fontWeight="700" textAnchor="middle">
@@ -305,41 +333,41 @@ export default function MatchAnalyticsChart({ balls, match }: MatchAnalyticsChar
 
             {chartMode === "over" && (
               <>
-                <Bar name={match.teamAName} dataKey="teamARuns" fill="#f59e0b" radius={[4, 4, 0, 0]} maxBarSize={28}>
+                <Bar name={inn1Team.name} dataKey="inn1Runs" fill="#f59e0b" radius={[4, 4, 0, 0]} maxBarSize={28}>
                   {chartData.map((entry, index) => (
                     <Cell
-                      key={`cell-a-${index}`}
+                      key={`cell-inn1-${index}`}
                       fill="#f59e0b"
-                      fillOpacity={entry.teamARuns !== undefined ? 1 : 0.15}
+                      fillOpacity={entry.inn1Runs !== undefined ? 1 : 0.15}
                     />
                   ))}
-                  <LabelList content={(props) => renderCustomWicketLabel(props, "teamAWickets")} />
-                  <LabelList content={(props) => renderTrophyBadge(props, "teamA")} />
+                  <LabelList content={(props) => renderCustomWicketLabel(props, "inn1Wickets")} />
+                  <LabelList content={(props) => renderTrophyBadge(props, "inn1")} />
                 </Bar>
-                <Bar name={match.teamBName} dataKey="teamBRuns" fill="#38bdf8" radius={[4, 4, 0, 0]} maxBarSize={28}>
+                <Bar name={inn2Team.name} dataKey="inn2Runs" fill="#38bdf8" radius={[4, 4, 0, 0]} maxBarSize={28}>
                   {chartData.map((entry, index) => (
                     <Cell
-                      key={`cell-b-${index}`}
+                      key={`cell-inn2-${index}`}
                       fill="#38bdf8"
-                      fillOpacity={entry.teamBRuns !== undefined ? 1 : 0.15}
+                      fillOpacity={entry.inn2Runs !== undefined ? 1 : 0.15}
                     />
                   ))}
-                  <LabelList content={(props) => renderCustomWicketLabel(props, "teamBWickets")} />
-                  <LabelList content={(props) => renderTrophyBadge(props, "teamB")} />
+                  <LabelList content={(props) => renderCustomWicketLabel(props, "inn2Wickets")} />
+                  <LabelList content={(props) => renderTrophyBadge(props, "inn2")} />
                 </Bar>
               </>
             )}
 
             {chartMode === "cumulative" && (
               <>
-                <Bar name={match.teamAName} dataKey="teamACumulative" fill="#f59e0b" radius={[4, 4, 0, 0]} maxBarSize={40}>
+                <Bar name={inn1Team.name} dataKey="inn1Cumulative" fill="#f59e0b" radius={[4, 4, 0, 0]} maxBarSize={40}>
                   {chartData.map((entry, index) => (
-                    <Cell key={`cell-a-cum-${index}`} fill="#f59e0b" fillOpacity={entry.teamACumulative !== undefined ? 1 : 0.1} />
+                    <Cell key={`cell-inn1-cum-${index}`} fill="#f59e0b" fillOpacity={entry.inn1Cumulative !== undefined ? 1 : 0.1} />
                   ))}
                 </Bar>
-                <Bar name={match.teamBName} dataKey="teamBCumulative" fill="#38bdf8" radius={[4, 4, 0, 0]} maxBarSize={40}>
+                <Bar name={inn2Team.name} dataKey="inn2Cumulative" fill="#38bdf8" radius={[4, 4, 0, 0]} maxBarSize={40}>
                   {chartData.map((entry, index) => (
-                    <Cell key={`cell-b-cum-${index}`} fill="#38bdf8" fillOpacity={entry.teamBCumulative !== undefined ? 1 : 0.1} />
+                    <Cell key={`cell-inn2-cum-${index}`} fill="#38bdf8" fillOpacity={entry.inn2Cumulative !== undefined ? 1 : 0.1} />
                   ))}
                 </Bar>
               </>
@@ -354,9 +382,9 @@ export default function MatchAnalyticsChart({ balls, match }: MatchAnalyticsChar
               <Award size={18} aria-hidden="true" />
             </div>
             <div>
-              <h4 className="text-sm font-semibold text-text-primary mb-1">{match.teamAName}</h4>
+              <h4 className="text-sm font-semibold text-text-primary mb-1">{inn1Team.name}</h4>
               <p className="text-sm text-text-secondary leading-relaxed tabular-nums">
-                Peak of {pluralize(maxOverScoreTeamA, "run")} in Over {topOverTeamA ? Number(topOverTeamA) + 1 : "?"}. Final score: {match.score.teamA.runs}/{match.score.teamA.wickets} ({match.score.teamA.overs} ov).
+                Peak of {pluralize(maxOverScoreInn1, "run")} in Over {topOverInn1 !== undefined ? Number(topOverInn1) + 1 : "?"}. Final score: {inn1Team.score.runs}/{inn1Team.score.wickets} ({inn1Team.score.overs} ov).
               </p>
             </div>
           </div>
@@ -368,9 +396,9 @@ export default function MatchAnalyticsChart({ balls, match }: MatchAnalyticsChar
               <Shield size={18} aria-hidden="true" />
             </div>
             <div>
-              <h4 className="text-sm font-semibold text-text-primary mb-1">{match.teamBName}</h4>
+              <h4 className="text-sm font-semibold text-text-primary mb-1">{inn2Team.name}</h4>
               <p className="text-sm text-text-secondary leading-relaxed tabular-nums">
-                Peak of {pluralize(maxOverScoreTeamB, "run")} in Over {topOverTeamB ? Number(topOverTeamB) + 1 : "?"}. Final score: {match.score.teamB.runs}/{match.score.teamB.wickets} ({match.score.teamB.overs} ov).
+                Peak of {pluralize(maxOverScoreInn2, "run")} in Over {topOverInn2 !== undefined ? Number(topOverInn2) + 1 : "?"}. Final score: {inn2Team.score.runs}/{inn2Team.score.wickets} ({inn2Team.score.overs} ov).
               </p>
             </div>
           </div>

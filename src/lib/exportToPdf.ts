@@ -3,6 +3,7 @@ import autoTable from "jspdf-autotable";
 import { doc, getDoc, collection, getDocs, query, where } from "firebase/firestore";
 import { db } from "./firebase";
 import { sortAndNumberMatches } from "./matchOrder";
+import { computeStandings } from "./standings";
 
 async function fetchPlayersByTeamIds(teamIds: string[]): Promise<Map<string, any[]>> {
   const map = new Map<string, any[]>();
@@ -44,65 +45,11 @@ export async function exportTournamentToPDF(tournamentId: string) {
   // Fetch all players via chunked parallel queries instead of N+1 per team
   const playersByTeam = await fetchPlayersByTeamIds(teams.map((t) => t.id));
 
-  const teamsWithPlayers = teams.map((t) => {
-    t.fullPlayers = playersByTeam.get(t.id) || [];
-
-    const teamMatches = matches.filter(
-      (m) =>
-        m.status === "completed" &&
-        (m.teamAId === t.id || m.teamBId === t.id)
-    );
-    const won = teamMatches.filter((m) => m.winnerId === t.id).length;
-    const lost = teamMatches.filter(
-      (m) => m.winnerId && m.winnerId !== t.id && m.winnerId !== "tie"
-    ).length;
-    const tied = teamMatches.filter((m) => m.winnerId === "tie").length;
-
-    let totalRunsScored = 0;
-    let totalOversFaced = 0;
-    let totalRunsConceded = 0;
-    let totalOversBowled = 0;
-
-    teamMatches.forEach((m) => {
-      const isTeamA = m.teamAId === t.id;
-      const ownScore = isTeamA ? m.score.teamA : m.score.teamB;
-      const oppScore = isTeamA ? m.score.teamB : m.score.teamA;
-      const maxOvers = m.maxOvers || 20;
-
-      totalRunsScored += ownScore?.runs || 0;
-      totalRunsConceded += oppScore?.runs || 0;
-
-      if (ownScore?.wickets >= 10) {
-        totalOversFaced += maxOvers;
-      } else {
-        totalOversFaced +=
-          Math.floor(ownScore?.overs || 0) + (((ownScore?.overs || 0) % 1) * 10) / 6;
-      }
-
-      if (oppScore?.wickets >= 10) {
-        totalOversBowled += maxOvers;
-      } else {
-        totalOversBowled +=
-          Math.floor(oppScore?.overs || 0) + (((oppScore?.overs || 0) % 1) * 10) / 6;
-      }
-    });
-
-    const nrrValue =
-      totalOversFaced > 0 && totalOversBowled > 0
-        ? totalRunsScored / totalOversFaced - totalRunsConceded / totalOversBowled
-        : 0;
-
-    t.standings = {
-      played: teamMatches.length,
-      won,
-      lost,
-      tied,
-      points: won * 2 + tied * 1,
-      nrr: nrrValue,
-    };
-
-    return t;
-  });
+  const teamsWithPlayers = teams.map((t) => ({
+    ...t,
+    fullPlayers: playersByTeam.get(t.id) || [],
+  }));
+  const standings = computeStandings(teamsWithPlayers, matches);
 
   const docPdf = new jsPDF({
     orientation: "portrait",
@@ -132,21 +79,14 @@ export async function exportTournamentToPDF(tournamentId: string) {
   docPdf.text("Standings", 14, yOffset);
   yOffset += 5;
 
-  teamsWithPlayers.sort((a, b) => {
-    if (a.standings.points !== b.standings.points) {
-      return b.standings.points - a.standings.points;
-    }
-    return b.standings.nrr - a.standings.nrr;
-  });
-
   const teamHeaders = [["Team", "Played", "Won", "Lost", "Points", "Net Run Rate"]];
-  const teamData = teamsWithPlayers.map((t) => [
+  const teamData = standings.map((t) => [
     t.name,
-    t.standings.played || 0,
-    t.standings.won || 0,
-    t.standings.lost || 0,
-    t.standings.points || 0,
-    t.standings.nrr.toFixed(3),
+    t.played || 0,
+    t.won || 0,
+    t.lost || 0,
+    t.points || 0,
+    t.nrr.toFixed(3),
   ]);
 
   autoTable(docPdf, {

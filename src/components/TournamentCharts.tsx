@@ -156,7 +156,7 @@ export function WormChart({
   teamAName,
   teamBName,
 }: {
-  chartData: { over: number; teamA: number; teamB: number }[];
+  chartData: { over: number; teamA?: number; teamB?: number }[];
   teamAName: string;
   teamBName: string;
 }) {

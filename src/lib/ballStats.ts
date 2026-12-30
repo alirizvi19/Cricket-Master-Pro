@@ -1,6 +1,8 @@
 export interface BallLike {
   extraType?: string | null;
   nbCountsAsFaced?: boolean;
+  over?: number | null;
+  ballNum?: number | null;
 }
 
 /**
@@ -10,6 +12,20 @@ export interface BallLike {
 export function isLegalBall(ball: BallLike | null | undefined): boolean {
   const extraType = ball?.extraType;
   return extraType !== 'wide' && extraType !== 'wd' && extraType !== 'nb';
+}
+
+/**
+ * Returns the 0-based over index for a delivery.
+ * Scoring stores `over` and `ballNum` after the delivery, so the 6th legal ball
+ * of an over is saved as `over: N + 1, ballNum: 0`.
+ */
+export function getBallOverIndex(ball: BallLike | null | undefined): number | undefined {
+  const over = ball?.over;
+  if (typeof over !== 'number' || Number.isNaN(over)) return undefined;
+  if (isLegalBall(ball) && ball?.ballNum === 0 && over > 0) {
+    return over - 1;
+  }
+  return over;
 }
 
 /**

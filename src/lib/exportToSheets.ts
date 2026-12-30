@@ -1,6 +1,7 @@
 import { doc, getDoc, collection, getDocs, query, where } from 'firebase/firestore';
 import { db } from './firebase';
 import { sortAndNumberMatches } from './matchOrder';
+import { computeStandings } from './standings';
 
 async function fetchPlayersByTeamIds(teamIds: string[]): Promise<Map<string, any[]>> {
   const map = new Map<string, any[]>();
@@ -75,14 +76,17 @@ export async function exportTournamentToSheets(tournamentId: string, accessToken
   const matchesSheetId = sheetData.sheets[1].properties.sheetId;
   const playersSheetId = sheetData.sheets[2].properties.sheetId;
 
-  const teamsRows = [['Team', 'Played', 'Won', 'Lost', 'Net Run Rate']];
-  teamsWithPlayers.forEach((t) => {
+  const standings = computeStandings(teamsWithPlayers, matches);
+  const teamsRows: any[][] = [['Team', 'Played', 'Won', 'Lost', 'Tied', 'Points', 'Net Run Rate']];
+  standings.forEach((s) => {
     teamsRows.push([
-      t.name,
-      t.matchesPlayed || 0,
-      t.wins || 0,
-      t.losses || 0,
-      t.netRunRate || 0,
+      s.name,
+      s.played,
+      s.won,
+      s.lost,
+      s.tied,
+      s.points,
+      Number(s.nrr.toFixed(3)),
     ]);
   });
 

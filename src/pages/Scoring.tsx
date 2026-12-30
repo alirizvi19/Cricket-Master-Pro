@@ -4,7 +4,7 @@ import { useAuth } from '@/src/lib/hooks';
 import { doc, getDoc, updateDoc, collection, addDoc, onSnapshot, query, orderBy, deleteDoc, where, getDocs, increment, runTransaction, setDoc, writeBatch } from 'firebase/firestore';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, RotateCcw, Settings, User, AlertTriangle, Check, X, ChevronDown, Users, Share2, Activity, Trophy, MessageCircle, RefreshCcw } from 'lucide-react';
+import { ArrowLeft, ArrowLeftRight, RotateCcw, Settings, User, AlertTriangle, Check, X, ChevronDown, Users, Share2, Activity, Trophy, MessageCircle, RefreshCcw } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Combobox } from '@headlessui/react';
 import Loading from '../components/Loading';
@@ -1376,6 +1376,64 @@ export default function Scoring() {
     }
   };
 
+  const handleSwapStrike = async () => {
+    const currentMatch = latestMatchRef.current ?? match;
+    if (!currentMatch || !id || !isAuthorized || isSubmittingRef.current) return;
+    if (currentMatch.status === 'completed') {
+      setActionError(FINALIZED_MATCH_MESSAGE);
+      return;
+    }
+    if (currentMatch.status === 'innings_completed') return;
+    const currentChasingSquadCount =
+      currentMatch.currentInnings === 2 && battingSquad.length > 0 ? battingSquad.length : undefined;
+    if (
+      isMatchAwaitingFinalization(
+        currentMatch,
+        availableTeams,
+        tournament?.oversPerMatch,
+        currentChasingSquadCount,
+      )
+    ) {
+      return;
+    }
+    if (!currentMatch.strikerId || !currentMatch.nonStrikerId) return;
+
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
+    setActionError(null);
+
+    try {
+      const updateData = {
+        strikerId: currentMatch.nonStrikerId || null,
+        strikerName: currentMatch.nonStrikerName || null,
+        strikerRole: currentMatch.nonStrikerRole || null,
+        strikerPhotoUrl: currentMatch.nonStrikerPhotoUrl || null,
+        strikerRuns: currentMatch.nonStrikerRuns || 0,
+        strikerBalls: currentMatch.nonStrikerBalls || 0,
+        nonStrikerId: currentMatch.strikerId || null,
+        nonStrikerName: currentMatch.strikerName || null,
+        nonStrikerRole: currentMatch.strikerRole || null,
+        nonStrikerPhotoUrl: currentMatch.strikerPhotoUrl || null,
+        nonStrikerRuns: currentMatch.strikerRuns || 0,
+        nonStrikerBalls: currentMatch.strikerBalls || 0,
+      };
+
+      await commitOfflineSafe(
+        updateDoc(doc(db, 'matches', id), updateData),
+        (err) => {
+          setActionError('Could not swap batters. Please try again.');
+          reportFirestoreError(err, OperationType.WRITE, `matches/${id}`);
+        }
+      );
+    } catch (err) {
+      setActionError('Could not swap batters. Please try again.');
+      reportFirestoreError(err, OperationType.WRITE, `matches/${id}`);
+    } finally {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
+    }
+  };
+
   if (loading) return <Loading />;
   if (!match) return <div className="min-h-screen bg-bg-main flex items-center justify-center text-text-primary font-semibold text-base p-4">Match not found</div>;
 
@@ -1441,6 +1499,13 @@ export default function Scoring() {
     tournament?.oversPerMatch,
     chasingSquadCount,
   );
+  const isSwapDisabled =
+    !match.strikerId ||
+    !match.nonStrikerId ||
+    isSubmitting ||
+    isInningsCompleted ||
+    isMatchCompleted ||
+    isAwaitingFinalization;
 
   const runsNeeded = match.currentInnings === 2
     ? Math.max(0, (match.score[opponentTeamKey].runs + 1) - score.runs)
@@ -1941,13 +2006,21 @@ export default function Scoring() {
         </section>
 
         {/* Players Mini Stats */}
-        <div className="grid grid-cols-2 divide-x divide-border-main bg-bg-elevated border-b border-border-main shrink-0">
+        <div
+          className={`bg-bg-elevated border-b border-border-main shrink-0 ${
+            isAuthorized
+              ? 'grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-stretch'
+              : 'grid grid-cols-2 divide-x divide-border-main'
+          }`}
+        >
           <div
-            className={`px-3 py-1.5 sm:p-2.5 flex items-center justify-between gap-2 bg-bg-secondary/60 transition-colors min-w-0 ${isAuthorized ? 'cursor-pointer hover:bg-bg-surface group' : ''}`}
+            className={`py-1.5 sm:p-2.5 flex items-center justify-between gap-1.5 sm:gap-2 bg-bg-secondary/60 transition-colors min-w-0 ${
+              isAuthorized ? 'px-2 cursor-pointer hover:bg-bg-surface group' : 'px-3'
+            }`}
             onClick={isAuthorized ? () => setShowBatsmanSelection({ type: 'striker' }) : undefined}
           >
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <div className="w-6 h-6 sm:w-7 sm:h-7 rounded-md bg-brand-muted border border-brand-border overflow-hidden flex items-center justify-center shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
+              <div className={`w-6 h-6 sm:w-7 sm:h-7 rounded-md bg-brand-muted border border-brand-border overflow-hidden items-center justify-center shrink-0 ${isAuthorized ? 'hidden min-[400px]:flex' : 'flex'}`}>
                 {match.strikerPhotoUrl ? (
                   <img src={match.strikerPhotoUrl} alt={match.strikerName || 'Striker'} width={28} height={28} loading="lazy" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
                 ) : (
@@ -1968,12 +2041,44 @@ export default function Scoring() {
               {match.strikerRuns || 0} <span className="text-xs font-normal text-text-dim">({match.strikerBalls || 0})</span>
             </div>
           </div>
+
+          {isAuthorized && (
+            <div className="relative flex items-center justify-center w-11 shrink-0 bg-bg-elevated">
+              <div aria-hidden="true" className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-px bg-border-main" />
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleSwapStrike();
+                }}
+                disabled={isSwapDisabled}
+                aria-label="Swap striker and non-striker"
+                title="Swap striker and non-striker"
+                className={`relative z-10 min-w-[44px] min-h-[44px] w-11 h-11 rounded-full flex items-center justify-center group focus:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
+                  isSwapDisabled ? 'cursor-not-allowed' : 'cursor-pointer'
+                }`}
+              >
+                <span
+                  className={`w-8 h-8 rounded-full flex items-center justify-center border transition-colors ${
+                    isSwapDisabled
+                      ? 'bg-bg-elevated border-border-main text-text-dim/40'
+                      : 'bg-bg-surface border-border-strong text-brand group-hover:bg-brand group-hover:text-black'
+                  }`}
+                >
+                  <ArrowLeftRight size={14} aria-hidden="true" />
+                </span>
+              </button>
+            </div>
+          )}
+
           <div
-            className={`px-3 py-1.5 sm:p-2.5 flex items-center justify-between gap-2 transition-colors min-w-0 ${isAuthorized ? 'cursor-pointer hover:bg-bg-surface group' : ''}`}
+            className={`py-1.5 sm:p-2.5 flex items-center justify-between gap-1.5 sm:gap-2 transition-colors min-w-0 ${
+              isAuthorized ? 'px-2 cursor-pointer hover:bg-bg-surface group' : 'px-3'
+            }`}
             onClick={isAuthorized ? () => setShowBatsmanSelection({ type: 'non-striker' }) : undefined}
           >
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <div className="w-6 h-6 sm:w-7 sm:h-7 rounded-md bg-bg-surface border border-border-main overflow-hidden flex items-center justify-center shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
+              <div className={`w-6 h-6 sm:w-7 sm:h-7 rounded-md bg-bg-surface border border-border-main overflow-hidden items-center justify-center shrink-0 ${isAuthorized ? 'hidden min-[400px]:flex' : 'flex'}`}>
                 {match.nonStrikerPhotoUrl ? (
                   <img src={match.nonStrikerPhotoUrl} alt={match.nonStrikerName || 'Non-striker'} width={28} height={28} loading="lazy" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
                 ) : (
