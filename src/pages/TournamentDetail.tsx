@@ -5,6 +5,7 @@ import { sendMatchStartNotifications } from "@/src/lib/notifications";
 import { sortAndNumberMatches, getMatchNumberMap } from "@/src/lib/matchOrder";
 import { getInningsTeams, getMatchResultText, isMatchAwaitingFinalization } from "@/src/lib/matchResult";
 import { countsAsBallFaced, getBallOverIndex, isLegalBall, pluralize, formatOversLabel } from "@/src/lib/ballStats";
+import { DismissalIcon, DuckIcon } from "../components/CricketIcons";
 import { computeStandings, oversToBalls } from "@/src/lib/standings";
 import {
   doc,
@@ -85,6 +86,7 @@ const MatchAnalyticsChart = lazyWithRetry(() => import("../components/MatchAnaly
 const StandingsAnalyticsChart = lazyWithRetry(() =>
   import("../components/TournamentCharts").then((m) => ({ default: m.StandingsAnalyticsChart }))
 );
+const TournamentAwards = lazyWithRetry(() => import("../components/TournamentAwards"));
 const PlayerPerformanceRadar = lazyWithRetry(() =>
   import("../components/TournamentCharts").then((m) => ({ default: m.PlayerPerformanceRadar }))
 );
@@ -1645,7 +1647,7 @@ export default function TournamentDetail() {
           />
         )}
         {activeTab === ("analytics" as any) && (
-          <TournamentAnalyticsSection teams={mappedTeams} />
+          <TournamentAnalyticsSection teams={mappedTeams} matches={matches} />
         )}
       </div>
 
@@ -5473,6 +5475,7 @@ function MatchDetailsModal({
           sixes: 0,
           out: false,
           dismissal: "",
+          wicketType: null,
         });
       }
       return batsmenMap.get(id);
@@ -5522,6 +5525,7 @@ function MatchDetailsModal({
         );
         outBatter.out = true;
         outBatter.dismissal = formatDismissal(ball);
+        outBatter.wicketType = ball.wicketType || "bowled";
 
         runningWickets += 1;
         const overStr = `${Math.floor(runningLegalBalls / 6)}.${runningLegalBalls % 6}`;
@@ -5887,11 +5891,18 @@ function MatchDetailsModal({
                                   {batsmen.map((b, idx) => (
                                     <tr key={idx} className="text-sm hover:bg-bg-elevated/40 transition-colors">
                                       <td className="py-2.5 px-3">
-                                        <div className="font-semibold text-text-primary">
+                                        <div className="font-semibold text-text-primary flex items-center gap-1.5">
                                           {b.name}
+                                          {b.out && b.runs === 0 && (
+                                            <span title="Duck" className="inline-flex">
+                                              <DuckIcon size={18} />
+                                              <span className="sr-only">Duck</span>
+                                            </span>
+                                          )}
                                         </div>
-                                        <div className="text-xs text-text-secondary mt-0.5">
-                                          {b.out ? b.dismissal : "Not out"}
+                                        <div className="text-xs text-text-secondary mt-0.5 flex items-center gap-1.5">
+                                          {b.out && <DismissalIcon type={b.wicketType} size={16} />}
+                                          <span>{b.out ? b.dismissal : "Not out"}</span>
                                         </div>
                                       </td>
                                       <td className="py-2.5 px-2 text-right font-bold text-text-primary tabular-nums">
@@ -8412,7 +8423,7 @@ function MatchesSection({
   );
 }
 
-function TournamentAnalyticsSection({ teams }: { teams: any[] }) {
+function TournamentAnalyticsSection({ teams, matches }: { teams: any[]; matches: any[] }) {
   // Orange Cap (Most Runs)
   const allPlayers = teams.flatMap(
     (t) => (t.fullPlayers || t.players)?.map((p: any) => ({ ...p, teamName: t.name })) || [],
@@ -8593,6 +8604,10 @@ function TournamentAnalyticsSection({ teams }: { teams: any[] }) {
             )}
           </div>
         </div>
+
+        <Suspense fallback={<p role="status" className="text-sm text-text-secondary py-4">Loading awards…</p>}>
+          <TournamentAwards matches={matches} teams={teams} />
+        </Suspense>
 
         {/* Radar Chart Player Comparison Card */}
         <div className="bg-bg-secondary border border-border-subtle rounded-2xl p-4 sm:p-6 flex flex-col gap-5">

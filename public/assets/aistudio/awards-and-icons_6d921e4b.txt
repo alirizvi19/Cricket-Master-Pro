@@ -1,0 +1,679 @@
+===== NEW FILE: src/components/CricketIcons.tsx =====
+import React from 'react';
+
+type IconProps = { size?: number; className?: string };
+
+function Svg({ size = 20, className = '', children }: IconProps & { children: React.ReactNode }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      className={`shrink-0 ${className}`}
+      fill="none"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {children}
+    </svg>
+  );
+}
+
+const WOOD = '#fbbf24';
+const RED = '#ef4444';
+const SKIN = '#fcd9b6';
+
+function Ball({ x, y, r = 3 }: { x: number; y: number; r?: number }) {
+  return (
+    <>
+      <circle cx={x} cy={y} r={r} fill={RED} />
+      <path d={`M${x - r * 0.5} ${y + r * 0.8}L${x + r * 0.5} ${y - r * 0.8}`} stroke="#fff" strokeWidth={r * 0.28} />
+    </>
+  );
+}
+
+function Stumps({ x = 6 }: { x?: number }) {
+  return (
+    <path
+      d={`M${x} 8.5V21M${x + 4} 8.5V21M${x + 8} 8.5V21M${x - 0.6} 6.8h4M${x + 4.6} 6.8h4`}
+      stroke={WOOD}
+      strokeWidth="1.9"
+      strokeLinecap="round"
+    />
+  );
+}
+
+export function DuckIcon(p: IconProps) {
+  return (
+    <Svg {...p}>
+      <path d="M3 13.2c2.2 1 4.4.7 6.4-.8 1-.8 1.3-1.8 1-3a4.6 4.6 0 1 1 8.3 1.8c-.5.9-.4 1.6.2 2.4.8 1 1.2 2 .9 3.200C19 19.700 16 21 12 21c-5.200 0-8.700-2.800-9-7.800Z" fill="#facc15" />
+      <path d="M18.600 6.700c1.400-.3 2.700 0 3.900.8-.9 1.400-2.200 2-4 1.900Z" fill="#f97316" />
+      <circle cx="15.800" cy="6.700" r="1" fill="#111827" />
+      <path d="M8 15.300c1.600 2.200 4.700 2.500 7 .5" stroke="#ca8a04" strokeWidth="1.500" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function BowledIcon(p: IconProps) {
+  return (
+    <Svg {...p}>
+      <path d="M5 9l-1.500 12M10 9v12M15 9l2.500 12" stroke={WOOD} strokeWidth="1.900" strokeLinecap="round" />
+      <path d="M3.500 5.500l3.500-2M12.500 3l3.500 1.800" stroke={WOOD} strokeWidth="1.900" strokeLinecap="round" />
+      <Ball x={19} y={10.500} r={3.200} />
+    </Svg>
+  );
+}
+
+export function CaughtIcon(p: IconProps) {
+  return (
+    <Svg {...p}>
+      <Ball x={12} y={6.500} r={4} />
+      <path d="M2.500 10.500c.1-1.300 1.900-1.400 2.200-.1l.8 3 5.300 1.900c.8.3 1.200.9 1.200 1.700V22H8.500c-3.400-1.300-5.500-4-6-11.500Z" fill={SKIN} />
+      <path d="M21.500 10.500c-.1-1.300-1.900-1.400-2.200-.1l-.8 3-5.300 1.900c-.8.3-1.200.9-1.200 1.700V22h3.500c3.400-1.300 5.500-4 6-11.500Z" fill={SKIN} />
+      <path d="M12 16v6" stroke="#b45309" strokeWidth="1" />
+    </Svg>
+  );
+}
+
+export function RunOutIcon(p: IconProps) {
+  return (
+    <Svg {...p}>
+      <circle cx="9.500" cy="4.200" r="2.400" fill={SKIN} />
+      <path d="M9 8.500l-2 5 3.500 2.500-1 5M7 13.500l-2.500 4H1.800M9 8.500l3.500 3 3-1M8.700 8.700L5 9.500l-1 2.500" stroke="#38bdf8" strokeWidth="2.200" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M18 9v12M21.500 9v12M17.300 6.800h5" stroke={WOOD} strokeWidth="1.800" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function StumpedIcon(p: IconProps) {
+  return (
+    <Svg {...p}>
+      <Stumps x={3} />
+      <path d="M15 21v-3.500l-2-3.700c-.5-1.200.9-2 1.700-1l1 1.300V8.500c0-1.200 1.700-1.200 1.800 0V7.300c.1-1.200 1.800-1.200 1.900 0v1.200c.2-1.100 1.800-1 1.900.1v7.200L20.500 21Z" fill="#22c55e" />
+      <path d="M15 18.800h5.700" stroke="#fff" strokeWidth="1.300" />
+    </Svg>
+  );
+}
+
+export function LbwIcon(p: IconProps) {
+  return (
+    <Svg {...p}>
+      <path d="M9 2.500h6.500l-.5 13 4 2.700c1 .8.600 2.800-.8 2.800H9Z" fill="#f1f5f9" />
+      <path d="M11 3v12.500M13.200 3v12.500M9 8.500h6.300" stroke="#94a3b8" strokeWidth="1.100" />
+      <Ball x={5} y={10} r={3} />
+    </Svg>
+  );
+}
+
+export function HitWicketIcon(p: IconProps) {
+  return (
+    <Svg {...p}>
+      <Stumps x={3.500} />
+      <path d="M21.500 2.500l-3 4" stroke="#f1f5f9" strokeWidth="2.200" strokeLinecap="round" />
+      <path d="M18.700 5.800l1.800 1.400-6.200 8.600c-1.100 1.300-4-.7-3-2.300Z" fill="#fb923c" />
+    </Svg>
+  );
+}
+
+export function BatIcon(p: IconProps) {
+  return (
+    <Svg {...p}>
+      <path d="M20.500 3.500l-5 5" stroke="#f1f5f9" strokeWidth="2.600" strokeLinecap="round" />
+      <path d="M13.700 7l3.300 3.300L7.500 20.500c-1.700 1.500-5.500-2.300-4-4Z" fill={WOOD} />
+    </Svg>
+  );
+}
+
+export function BallIcon(p: IconProps) {
+  return (
+    <Svg {...p}>
+      <circle cx="12" cy="12" r="9" fill={RED} />
+      <path d="M8 20.200L14.300 3.300M9.900 20.800L16.200 4" stroke="#fff" strokeWidth="1.100" />
+      <path d="M6 17.500L10.800 4.800M13.400 19.300L18 7" stroke="#fff" strokeWidth="1" strokeDasharray="1.500 1.500" />
+    </Svg>
+  );
+}
+
+function Badge({ text, fill, ...p }: IconProps & { text: string; fill: string }) {
+  return (
+    <Svg {...p}>
+      <circle cx="12" cy="12" r="10.500" fill={fill} />
+      <text x="12" y="16.200" textAnchor="middle" fontSize={text.length > 1 ? 9.500 : 12.500} fontWeight="800" fill="#fff" fontFamily="Inter, system-ui, sans-serif">
+        {text}
+      </text>
+    </Svg>
+  );
+}
+
+export const FourIcon = (p: IconProps) => <Badge {...p} text="4" fill="#2563eb" />;
+export const SixIcon = (p: IconProps) => <Badge {...p} text="6" fill="#7c3aed" />;
+export const DotBallIcon = (p: IconProps) => <Badge {...p} text="0" fill="#475569" />;
+export const MaidenIcon = (p: IconProps) => <Badge {...p} text="M" fill="#0d9488" />;
+export const ExtrasIcon = (p: IconProps) => <Badge {...p} text="Ex" fill="#db2777" />;
+
+export function DismissalIcon({ type, ...p }: IconProps & { type?: string | null }) {
+  switch ((type || '').trim().toLowerCase().replace(/_/g, ' ')) {
+    case 'bowled':
+    case 'b':
+      return <BowledIcon {...p} />;
+    case 'caught':
+    case 'c':
+    case 'c & b':
+    case 'c&b':
+    case 'caught and bowled':
+    case 'caught & bowled':
+      return <CaughtIcon {...p} />;
+    case 'run out':
+    case 'runout':
+      return <RunOutIcon {...p} />;
+    case 'stumped':
+    case 'st':
+      return <StumpedIcon {...p} />;
+    case 'lbw':
+      return <LbwIcon {...p} />;
+    case 'hit wicket':
+    case 'hitwicket':
+      return <HitWicketIcon {...p} />;
+    default:
+      return null;
+  }
+}
+===== END FILE: src/components/CricketIcons.tsx =====
+===== NEW FILE: src/lib/tournamentAwards.ts =====
+import { countsAsBallFaced, getBallOverIndex, isLegalBall, pluralize } from './ballStats';
+
+export interface AwardEntry {
+  id: string;
+  name: string;
+  team: string;
+  value: string;
+  detail: string;
+}
+
+export interface TournamentAwards {
+  batting: Record<'highScore' | 'sixes' | 'fours', AwardEntry[]>;
+  bowling: Record<'figures' | 'dots' | 'maidens', AwardEntry[]>;
+  fielding: Record<'catches' | 'runOuts' | 'stumpings', AwardEntry[]>;
+  fun: Record<'ducks' | 'extras', AwardEntry[]>;
+  teamExtras: AwardEntry[];
+  catchesWithoutFielder: number;
+}
+
+const TOP = 3;
+
+interface Tally {
+  id: string;
+  name: string;
+  team: string;
+  runs: number;
+  faced: number;
+  fours: number;
+  sixes: number;
+  high: number;
+  highBalls: number;
+  highOut: boolean;
+  ducks: number;
+  goldenDucks: number;
+  legal: number;
+  conceded: number;
+  wickets: number;
+  dots: number;
+  maidens: number;
+  bestWickets: number;
+  bestRuns: number;
+  wides: number;
+  noBalls: number;
+  extraRuns: number;
+  catches: number;
+  runOuts: number;
+  stumpings: number;
+}
+
+const norm = (v: unknown) => String(v || '').trim().toLowerCase().replace(/_/g, ' ');
+const isWide = (t: unknown) => t === 'wide' || t === 'wd';
+const isBye = (t: unknown) => t === 'bye' || t === 'b' || t === 'lb' || t === 'legbye';
+const oversText = (balls: number) => `${Math.floor(balls / 6)}.${balls % 6}`;
+
+/** Builds every award from the saved deliveries, so old matches are included too. */
+export function computeTournamentAwards(
+  matches: { match: any; balls: any[] }[],
+  teams: any[],
+): TournamentAwards {
+  const players = new Map<string, Tally>();
+  const roster = new Map<string, { name: string; team: string }>();
+  const teamName = new Map<string, string>();
+  const teamExtras = new Map<string, { wides: number; noBalls: number; runs: number }>();
+  let catchesWithoutFielder = 0;
+
+  (teams || []).forEach((t) => {
+    teamName.set(t.id, t.name || 'Team');
+    (t.fullPlayers || []).forEach((p: any) => roster.set(p.id, { name: p.name, team: t.name || '' }));
+  });
+
+  const get = (id?: string | null, name?: string | null, team = ''): Tally | null => {
+    const key = id || (name ? `name:${norm(name)}` : '');
+    if (!key) return null;
+    let p = players.get(key);
+    if (!p) {
+      const known = roster.get(key);
+      p = {
+        id: key,
+        name: known?.name || name || 'Unknown',
+        team: known?.team || team,
+        runs: 0, faced: 0, fours: 0, sixes: 0, high: -1, highBalls: 0, highOut: true,
+        ducks: 0, goldenDucks: 0,
+        legal: 0, conceded: 0, wickets: 0, dots: 0, maidens: 0, bestWickets: 0, bestRuns: 0,
+        wides: 0, noBalls: 0, extraRuns: 0,
+        catches: 0, runOuts: 0, stumpings: 0,
+      };
+      players.set(key, p);
+    }
+    return p;
+  };
+
+  matches.forEach(({ match, balls }) => {
+    const firstIsA = match.battingFirst !== 'teamB';
+    [1, 2].forEach((innings) => {
+      const inningsBalls = (balls || []).filter((b) => (b.innings || 1) === innings);
+      if (inningsBalls.length === 0) return;
+      const batIsA = innings === 1 ? firstIsA : !firstIsA;
+      const batTeam = teamName.get(batIsA ? match.teamAId : match.teamBId) || (batIsA ? match.teamAName : match.teamBName) || '';
+      const bowlId = batIsA ? match.teamBId : match.teamAId;
+      const bowlTeam = teamName.get(bowlId) || (batIsA ? match.teamBName : match.teamAName) || '';
+      const bat = new Map<Tally, { runs: number; faced: number; out: boolean }>();
+      const bowl = new Map<Tally, { runs: number; wickets: number }>();
+      const overs = new Map<number, any[]>();
+      const batLine = (p: Tally) => {
+        if (!bat.has(p)) bat.set(p, { runs: 0, faced: 0, out: false });
+        return bat.get(p)!;
+      };
+
+      inningsBalls.forEach((ball, idx) => {
+        const runs = Number(ball.runs) || 0;
+        const extra = Number(ball.extra) || 0;
+        const striker = get(ball.strikerId, ball.strikerName, batTeam);
+        if (striker) {
+          const line = batLine(striker);
+          line.runs += runs;
+          if (countsAsBallFaced(ball)) line.faced += 1;
+          if (runs === 4) striker.fours += 1;
+          if (runs === 6) striker.sixes += 1;
+        }
+
+        const wicketType = ball.isWicket ? norm(ball.wicketType) : '';
+        const isRunOut = wicketType === 'run out' || wicketType === 'runout';
+        if (ball.isWicket) {
+          const nonStrikerOut = Boolean(ball.outBatsmanId) && ball.outBatsmanId === ball.nonStrikerId;
+          const out = get(
+            ball.outBatsmanId || ball.strikerId,
+            nonStrikerOut ? ball.nonStrikerName : ball.strikerName,
+            batTeam,
+          );
+          if (out) batLine(out).out = true;
+        }
+
+        const bowler = get(ball.bowlerId, ball.bowlerName, bowlTeam);
+        if (bowler) {
+          if (!bowl.has(bowler)) bowl.set(bowler, { runs: 0, wickets: 0 });
+          const line = bowl.get(bowler)!;
+          if (isLegalBall(ball)) bowler.legal += 1;
+          if (!isBye(ball.extraType)) {
+            line.runs += runs + extra;
+            if (runs + extra === 0) bowler.dots += 1;
+          }
+          if (ball.isWicket && !isRunOut) line.wickets += 1;
+          if (isWide(ball.extraType)) bowler.wides += 1;
+          if (ball.extraType === 'nb') bowler.noBalls += 1;
+          if (isWide(ball.extraType) || ball.extraType === 'nb') bowler.extraRuns += extra;
+        }
+        if (isWide(ball.extraType) || ball.extraType === 'nb') {
+          const t = teamExtras.get(bowlId) || { wides: 0, noBalls: 0, runs: 0 };
+          if (ball.extraType === 'nb') t.noBalls += 1;
+          else t.wides += 1;
+          t.runs += extra;
+          teamExtras.set(bowlId, t);
+        }
+
+        if (ball.isWicket) {
+          const caughtAndBowled = ['c & b', 'c&b', 'caught and bowled', 'caught & bowled'].includes(wicketType);
+          const fielder = caughtAndBowled ? bowler : get(ball.fielderId, ball.fielderName, bowlTeam);
+          if (caughtAndBowled || wicketType === 'caught' || wicketType === 'c') {
+            if (fielder) fielder.catches += 1;
+            else catchesWithoutFielder += 1;
+          } else if (isRunOut && fielder) fielder.runOuts += 1;
+          else if ((wicketType === 'stumped' || wicketType === 'st') && fielder) fielder.stumpings += 1;
+        }
+
+        const over = getBallOverIndex(ball) ?? Math.floor(idx / 6);
+        overs.set(over, [...(overs.get(over) || []), ball]);
+      });
+
+      overs.forEach((overBalls) => {
+        const legal = overBalls.filter((b) => isLegalBall(b));
+        const first = legal[0];
+        if (legal.length !== 6 || overBalls.some((b) => b.bowlerId !== first.bowlerId)) return;
+        const given = overBalls
+          .filter((b) => !isBye(b.extraType))
+          .reduce((sum, b) => sum + (Number(b.runs) || 0) + (Number(b.extra) || 0), 0);
+        const bowler = get(first.bowlerId, first.bowlerName, bowlTeam);
+        if (given === 0 && bowler) bowler.maidens += 1;
+      });
+
+      bat.forEach((line, p) => {
+        p.runs += line.runs;
+        p.faced += line.faced;
+        if (line.runs > p.high || (line.runs === p.high && p.highOut && !line.out)) {
+          p.high = line.runs;
+          p.highBalls = line.faced;
+          p.highOut = line.out;
+        }
+        if (line.out && line.runs === 0) {
+          p.ducks += 1;
+          if (line.faced === 1) p.goldenDucks += 1;
+        }
+      });
+      bowl.forEach((line, p) => {
+        p.conceded += line.runs;
+        p.wickets += line.wickets;
+        if (line.wickets > p.bestWickets || (line.wickets === p.bestWickets && line.wickets > 0 && line.runs < p.bestRuns)) {
+          p.bestWickets = line.wickets;
+          p.bestRuns = line.runs;
+        }
+      });
+    });
+  });
+
+  const all = [...players.values()];
+  /** Top players; the comparator decides ties, then name keeps the order stable. */
+  const top = (
+    include: (p: Tally) => boolean,
+    compare: (a: Tally, b: Tally) => number,
+    value: (p: Tally) => string,
+    detail: (p: Tally) => string,
+  ): AwardEntry[] =>
+    all
+      .filter(include)
+      .sort((a, b) => compare(a, b) || a.name.localeCompare(b.name))
+      .slice(0, TOP)
+      .map((p) => ({ id: p.id, name: p.name, team: p.team, value: value(p), detail: detail(p) }));
+
+  const extraBalls = (wides: number, noBalls: number) =>
+    `${pluralize(wides, 'wide')}, ${pluralize(noBalls, 'no-ball')}`;
+
+  return {
+    batting: {
+      highScore: top((p) => p.high > 0, (a, b) => b.high - a.high || a.highBalls - b.highBalls, (p) => `${p.high}${p.highOut ? '' : '*'}`, (p) => pluralize(p.highBalls, 'ball')),
+      sixes: top((p) => p.sixes > 0, (a, b) => b.sixes - a.sixes || a.faced - b.faced, (p) => `${p.sixes}`, (p) => pluralize(p.faced, 'ball')),
+      fours: top((p) => p.fours > 0, (a, b) => b.fours - a.fours || a.faced - b.faced, (p) => `${p.fours}`, (p) => pluralize(p.faced, 'ball')),
+    },
+    bowling: {
+      figures: top((p) => p.bestWickets > 0, (a, b) => b.bestWickets - a.bestWickets || a.bestRuns - b.bestRuns, (p) => `${p.bestWickets}/${p.bestRuns}`, () => 'in one match'),
+      dots: top((p) => p.dots > 0, (a, b) => b.dots - a.dots || a.legal - b.legal, (p) => `${p.dots}`, (p) => `${oversText(p.legal)} overs`),
+      maidens: top((p) => p.maidens > 0, (a, b) => b.maidens - a.maidens || a.legal - b.legal, (p) => `${p.maidens}`, (p) => `${oversText(p.legal)} overs`),
+    },
+    fielding: {
+      catches: top((p) => p.catches > 0, (a, b) => b.catches - a.catches, (p) => `${p.catches}`, () => ''),
+      runOuts: top((p) => p.runOuts > 0, (a, b) => b.runOuts - a.runOuts, (p) => `${p.runOuts}`, () => ''),
+      stumpings: top((p) => p.stumpings > 0, (a, b) => b.stumpings - a.stumpings, (p) => `${p.stumpings}`, () => ''),
+    },
+    fun: {
+      ducks: top((p) => p.ducks > 0, (a, b) => b.ducks - a.ducks || b.goldenDucks - a.goldenDucks, (p) => `${p.ducks}`, (p) => (p.goldenDucks > 0 ? `${p.goldenDucks} golden` : '')),
+      extras: top((p) => p.wides + p.noBalls > 0, (a, b) => b.extraRuns - a.extraRuns || b.wides + b.noBalls - a.wides - a.noBalls, (p) => `${p.extraRuns}`, (p) => extraBalls(p.wides, p.noBalls)),
+    },
+    teamExtras: [...teamExtras.entries()]
+      .sort((a, b) => b[1].runs - a[1].runs)
+      .map(([id, t]) => ({ id, name: teamName.get(id) || 'Team', team: '', value: `${t.runs}`, detail: extraBalls(t.wides, t.noBalls) })),
+    catchesWithoutFielder,
+  };
+}
+===== END FILE: src/lib/tournamentAwards.ts =====
+===== NEW FILE: src/components/TournamentAwards.tsx =====
+import React, { useEffect, useMemo, useState } from 'react';
+import { collection, getDocs, orderBy, query } from 'firebase/firestore';
+import { db } from '@/src/lib/firebase';
+import { computeTournamentAwards, type AwardEntry } from '@/src/lib/tournamentAwards';
+import {
+  BallIcon,
+  BatIcon,
+  CaughtIcon,
+  DotBallIcon,
+  DuckIcon,
+  ExtrasIcon,
+  FourIcon,
+  MaidenIcon,
+  RunOutIcon,
+  SixIcon,
+  StumpedIcon,
+} from './CricketIcons';
+
+type Icon = React.ComponentType<{ size?: number; className?: string }>;
+
+function AwardCard({ icon: IconCmp, title, note, entries }: { icon: Icon; title: string; note?: string; entries: AwardEntry[] }) {
+  return (
+    <div className="bg-bg-secondary border border-border-subtle rounded-2xl p-4 min-w-0">
+      <div className="flex items-center gap-3 mb-3">
+        <div className="w-10 h-10 rounded-xl bg-bg-elevated border border-border-main flex items-center justify-center shrink-0">
+          <IconCmp size={24} />
+        </div>
+        <div className="min-w-0">
+          <h4 className="text-sm font-semibold text-text-primary">{title}</h4>
+          {note && <p className="text-xs text-text-secondary">{note}</p>}
+        </div>
+      </div>
+      {entries.length === 0 ? (
+        <p className="text-sm text-text-secondary py-2">None yet</p>
+      ) : (
+        <ol className="space-y-1.5">
+          {entries.map((e, i) => (
+            <li
+              key={e.id}
+              className={`flex items-center justify-between gap-3 px-3 py-2 rounded-lg ${i === 0 ? 'bg-brand/10' : 'bg-bg-elevated/60'}`}
+            >
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-text-primary truncate">{e.name}</div>
+                <div className="text-xs text-text-secondary truncate">
+                  {[e.team, e.detail].filter(Boolean).join(' · ')}
+                </div>
+              </div>
+              <span className={`text-base font-bold tabular-nums shrink-0 ${i === 0 ? 'text-brand' : 'text-text-primary'}`}>
+                {e.value}
+              </span>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+function Group({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section className="space-y-3">
+      <h3 className="text-base font-semibold text-text-primary">{title}</h3>
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">{children}</div>
+    </section>
+  );
+}
+
+export default function TournamentAwards({ matches, teams }: { matches: any[]; teams: any[] }) {
+  const completed = useMemo(() => (matches || []).filter((m) => m.status === 'completed'), [matches]);
+  const loadKey = completed
+    .map((m) => `${m.id}:${m.score?.teamA?.runs}/${m.score?.teamB?.runs}`)
+    .sort()
+    .join('|');
+  const [ballsByMatch, setBallsByMatch] = useState<Record<string, any[]> | null>(null);
+  const [error, setError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setError(false);
+    Promise.all(
+      completed.map(async (m) => {
+        const snap = await getDocs(query(collection(db, 'matches', m.id, 'balls'), orderBy('timestamp', 'asc')));
+        return [m.id, snap.docs.map((d) => ({ id: d.id, ...d.data() }))] as const;
+      }),
+    )
+      .then((rows) => {
+        if (!cancelled) setBallsByMatch(Object.fromEntries(rows));
+      })
+      .catch((err) => {
+        console.error('Could not load awards:', err);
+        if (!cancelled) setError(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // loadKey changes whenever a match is completed or its score is edited
+  }, [loadKey, attempt]);
+
+  const awards = useMemo(
+    () =>
+      ballsByMatch
+        ? computeTournamentAwards(completed.map((match) => ({ match, balls: ballsByMatch[match.id] || [] })), teams)
+        : null,
+    [ballsByMatch, completed, teams],
+  );
+
+  if (error) {
+    return (
+      <div role="alert" className="bg-bg-secondary border border-border-subtle rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+        <p className="text-sm text-text-secondary">Could not load the awards.</p>
+        <button
+          type="button"
+          onClick={() => setAttempt((n) => n + 1)}
+          className="min-h-[44px] px-4 rounded-lg bg-brand text-black text-sm font-semibold hover:bg-brand-hover transition-colors"
+        >
+          Try again
+        </button>
+      </div>
+    );
+  }
+  if (!awards) {
+    return <p role="status" className="text-sm text-text-secondary py-4">Loading awards…</p>;
+  }
+  if (completed.length === 0) {
+    return <p className="text-sm text-text-secondary py-4">Awards appear after the first match is completed.</p>;
+  }
+
+  const { batting, bowling, fielding, fun, teamExtras, catchesWithoutFielder } = awards;
+  return (
+    <div className="space-y-6 sm:space-y-8">
+      <Group title="Batting">
+        <AwardCard icon={BatIcon} title="Highest score" note="* not out" entries={batting.highScore} />
+        <AwardCard icon={SixIcon} title="Most sixes" entries={batting.sixes} />
+        <AwardCard icon={FourIcon} title="Most fours" entries={batting.fours} />
+      </Group>
+      <Group title="Bowling">
+        <AwardCard icon={BallIcon} title="Best bowling" entries={bowling.figures} />
+        <AwardCard icon={DotBallIcon} title="Most dot balls" entries={bowling.dots} />
+        <AwardCard icon={MaidenIcon} title="Most maidens" entries={bowling.maidens} />
+      </Group>
+      <Group title="Fielding">
+        <AwardCard
+          icon={CaughtIcon}
+          title="Most catches"
+          note={catchesWithoutFielder > 0 ? `${catchesWithoutFielder} saved without a fielder` : undefined}
+          entries={fielding.catches}
+        />
+        <AwardCard icon={RunOutIcon} title="Most run outs" entries={fielding.runOuts} />
+        <AwardCard icon={StumpedIcon} title="Most stumpings" entries={fielding.stumpings} />
+      </Group>
+      <Group title="Ducks and extras">
+        <AwardCard icon={DuckIcon} title="Most ducks" note="Out for 0" entries={fun.ducks} />
+        <AwardCard icon={ExtrasIcon} title="Most extras bowled" note="Runs from wides and no-balls" entries={fun.extras} />
+        <AwardCard icon={ExtrasIcon} title="Extras by team" note="Runs from wides and no-balls" entries={teamExtras} />
+      </Group>
+    </div>
+  );
+}
+===== END FILE: src/components/TournamentAwards.tsx =====
+===== PATCH: src/pages/TournamentDetail.tsx =====
+diff --git a/src/pages/TournamentDetail.tsx b/src/pages/TournamentDetail.tsx
+index fae4c2d..83be5a6 100644
+--- a/src/pages/TournamentDetail.tsx
++++ b/src/pages/TournamentDetail.tsx
+@@ -5,6 +5,7 @@ import { sendMatchStartNotifications } from "@/src/lib/notifications";
+ import { sortAndNumberMatches, getMatchNumberMap } from "@/src/lib/matchOrder";
+ import { getInningsTeams, getMatchResultText, isMatchAwaitingFinalization } from "@/src/lib/matchResult";
+ import { countsAsBallFaced, getBallOverIndex, isLegalBall, pluralize, formatOversLabel } from "@/src/lib/ballStats";
++import { DismissalIcon, DuckIcon } from "../components/CricketIcons";
+ import { computeStandings, oversToBalls } from "@/src/lib/standings";
+ import {
+   doc,
+@@ -85,6 +86,7 @@ const MatchAnalyticsChart = lazyWithRetry(() => import("../components/MatchAnaly
+ const StandingsAnalyticsChart = lazyWithRetry(() =>
+   import("../components/TournamentCharts").then((m) => ({ default: m.StandingsAnalyticsChart }))
+ );
++const TournamentAwards = lazyWithRetry(() => import("../components/TournamentAwards"));
+ const PlayerPerformanceRadar = lazyWithRetry(() =>
+   import("../components/TournamentCharts").then((m) => ({ default: m.PlayerPerformanceRadar }))
+ );
+@@ -1645,7 +1647,7 @@ export default function TournamentDetail() {
+           />
+         )}
+         {activeTab === ("analytics" as any) && (
+-          <TournamentAnalyticsSection teams={mappedTeams} />
++          <TournamentAnalyticsSection teams={mappedTeams} matches={matches} />
+         )}
+       </div>
+ 
+@@ -5473,6 +5475,7 @@ function MatchDetailsModal({
+           sixes: 0,
+           out: false,
+           dismissal: "",
++          wicketType: null,
+         });
+       }
+       return batsmenMap.get(id);
+@@ -5522,6 +5525,7 @@ function MatchDetailsModal({
+         );
+         outBatter.out = true;
+         outBatter.dismissal = formatDismissal(ball);
++        outBatter.wicketType = ball.wicketType || "bowled";
+ 
+         runningWickets += 1;
+         const overStr = `${Math.floor(runningLegalBalls / 6)}.${runningLegalBalls % 6}`;
+@@ -5887,11 +5891,18 @@ function MatchDetailsModal({
+                                   {batsmen.map((b, idx) => (
+                                     <tr key={idx} className="text-sm hover:bg-bg-elevated/40 transition-colors">
+                                       <td className="py-2.5 px-3">
+-                                        <div className="font-semibold text-text-primary">
++                                        <div className="font-semibold text-text-primary flex items-center gap-1.5">
+                                           {b.name}
++                                          {b.out && b.runs === 0 && (
++                                            <span title="Duck" className="inline-flex">
++                                              <DuckIcon size={18} />
++                                              <span className="sr-only">Duck</span>
++                                            </span>
++                                          )}
+                                         </div>
+-                                        <div className="text-xs text-text-secondary mt-0.5">
+-                                          {b.out ? b.dismissal : "Not out"}
++                                        <div className="text-xs text-text-secondary mt-0.5 flex items-center gap-1.5">
++                                          {b.out && <DismissalIcon type={b.wicketType} size={16} />}
++                                          <span>{b.out ? b.dismissal : "Not out"}</span>
+                                         </div>
+                                       </td>
+                                       <td className="py-2.5 px-2 text-right font-bold text-text-primary tabular-nums">
+@@ -8412,7 +8423,7 @@ function MatchesSection({
+   );
+ }
+ 
+-function TournamentAnalyticsSection({ teams }: { teams: any[] }) {
++function TournamentAnalyticsSection({ teams, matches }: { teams: any[]; matches: any[] }) {
+   // Orange Cap (Most Runs)
+   const allPlayers = teams.flatMap(
+     (t) => (t.fullPlayers || t.players)?.map((p: any) => ({ ...p, teamName: t.name })) || [],
+@@ -8594,6 +8605,10 @@ function TournamentAnalyticsSection({ teams }: { teams: any[] }) {
+           </div>
+         </div>
+ 
++        <Suspense fallback={<p role="status" className="text-sm text-text-secondary py-4">Loading awards…</p>}>
++          <TournamentAwards matches={matches} teams={teams} />
++        </Suspense>
++
+         {/* Radar Chart Player Comparison Card */}
+         <div className="bg-bg-secondary border border-border-subtle rounded-2xl p-4 sm:p-6 flex flex-col gap-5">
+           <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border-subtle pb-4">
+===== END PATCH =====
