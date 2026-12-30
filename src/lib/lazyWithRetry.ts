@@ -98,8 +98,10 @@ export async function importWithRetry<T>(
     }
   }
 
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
   const shouldAutoReload =
     typeof window !== 'undefined' &&
+    isOnline &&
     isDynamicImportError(lastError) &&
     !isScoringSaveInProgress() &&
     !readReloadGuard();

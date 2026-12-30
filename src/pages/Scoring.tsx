@@ -1,7 +1,7 @@
 // src/pages/Scoring.tsx
 import { db, handleFirestoreError, OperationType } from '@/src/lib/firebase';
 import { useAuth } from '@/src/lib/hooks';
-import { doc, getDoc, updateDoc, collection, addDoc, onSnapshot, query, orderBy, deleteDoc, where, getDocs, increment, runTransaction, setDoc, writeBatch } from 'firebase/firestore';
+import { doc, getDoc, updateDoc, collection, addDoc, onSnapshot, query, orderBy, deleteDoc, where, getDocs, increment, runTransaction, setDoc, writeBatch, waitForPendingWrites } from 'firebase/firestore';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { ArrowLeft, ArrowLeftRight, RotateCcw, Settings, User, AlertTriangle, Check, X, ChevronDown, Users, Share2, Activity, Trophy, MessageCircle, RefreshCcw } from 'lucide-react';
@@ -12,10 +12,11 @@ import { getMatchNumberMap } from '@/src/lib/matchOrder';
 import { getMatchResultText, isMatchAwaitingFinalization } from '@/src/lib/matchResult';
 import { countsAsBallFaced, isLegalBall, pluralize } from '@/src/lib/ballStats';
 import { beginScoringSave, endScoringSave } from '@/src/lib/lazyWithRetry';
+import { commitOfflineSafe, isOfflineOrUnavailableError } from '@/src/lib/offlineWrite';
 
 const FINALIZED_MATCH_MESSAGE = 'This match is finalized. Balls can no longer be undone.';
 const OFFLINE_FINALIZE_MESSAGE = 'Connect to the internet to finalize this match.';
-const DOUBLE_TAP_LOCK_MS = 250;
+const PENDING_FINALIZE_MESSAGE = 'Wait until all balls are synced, then finalize.';
 
 function reportFirestoreError(err: unknown, operationType: OperationType, path: string | null) {
   try {
@@ -24,34 +25,6 @@ function reportFirestoreError(err: unknown, operationType: OperationType, path: 
     // handleFirestoreError throws after logging; swallow here so setActionError stays visible
     // and callers never leave unhandled promise rejections.
   }
-}
-
-function isOfflineOrUnavailableError(err: unknown): boolean {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return true;
-  if (!err || typeof err !== 'object') return false;
-  const code = 'code' in err ? String((err as any).code) : '';
-  const message = 'message' in err ? String((err as any).message).toLowerCase() : '';
-  return (
-    code === 'unavailable' ||
-    code === 'deadline-exceeded' ||
-    message.includes('offline') ||
-    message.includes('network') ||
-    message.includes('unavailable') ||
-    message.includes('could not reach cloud firestore backend')
-  );
-}
-
-async function commitOfflineSafe(
-  writePromise: Promise<void>,
-  onError: (err: unknown) => void,
-): Promise<void> {
-  const guardedPromise = writePromise.catch((err) => {
-    onError(err);
-  });
-  await Promise.race([
-    guardedPromise,
-    new Promise<void>((resolve) => window.setTimeout(resolve, DOUBLE_TAP_LOCK_MS)),
-  ]);
 }
 
 function getMatchScoreKey(matchData: any): string {
@@ -111,6 +84,88 @@ export default function Scoring() {
   const isCompletingRef = useRef(false);
   const latestMatchRef = useRef<any>(null);
   const latestBallsRef = useRef<any[]>([]);
+  const [isOnline, setIsOnline] = useState<boolean>(
+    () => (typeof navigator === 'undefined' ? true : navigator.onLine),
+  );
+  const [pendingBallsCount, setPendingBallsCount] = useState(0);
+  const [matchHasPendingWrites, setMatchHasPendingWrites] = useState(false);
+  const [showSyncingStatus, setShowSyncingStatus] = useState(false);
+  const [showAllSynced, setShowAllSynced] = useState(false);
+  const pendingBallsCountRef = useRef(0);
+  const matchHasPendingWritesRef = useRef(false);
+  const hasPendingRef = useRef(false);
+  const wasOfflineOrSyncingPendingRef = useRef(false);
+  const prevHasPendingRef = useRef(false);
+
+  const hasPending = pendingBallsCount > 0 || matchHasPendingWrites;
+
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isOnline || !hasPending) {
+      setShowSyncingStatus(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setShowSyncingStatus(true);
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [isOnline, hasPending]);
+
+  useEffect(() => {
+    if (hasPending && (!isOnline || showSyncingStatus)) {
+      wasOfflineOrSyncingPendingRef.current = true;
+    }
+    if (hasPending) {
+      setShowAllSynced(false);
+    } else if (
+      prevHasPendingRef.current &&
+      isOnline &&
+      wasOfflineOrSyncingPendingRef.current
+    ) {
+      wasOfflineOrSyncingPendingRef.current = false;
+      setShowAllSynced(true);
+      const timer = window.setTimeout(() => {
+        setShowAllSynced(false);
+      }, 3000);
+      prevHasPendingRef.current = hasPending;
+      return () => window.clearTimeout(timer);
+    }
+    prevHasPendingRef.current = hasPending;
+  }, [hasPending, isOnline, showSyncingStatus]);
+
+  const syncStatus = useMemo<{ text: string; tone: 'offline' | 'syncing' | 'synced' } | null>(() => {
+    if (!isOnline) {
+      if (hasPending) {
+        const label =
+          pendingBallsCount > 0
+            ? `${pluralize(pendingBallsCount, 'ball')} saved on this phone`
+            : 'changes saved on this phone';
+        return { text: `Offline – ${label}`, tone: 'offline' };
+      }
+      return { text: 'Offline – scoring still works', tone: 'offline' };
+    }
+    if (hasPending && showSyncingStatus) {
+      const label =
+        pendingBallsCount > 0
+          ? pluralize(pendingBallsCount, 'ball')
+          : 'changes';
+      return { text: `Syncing ${label}…`, tone: 'syncing' };
+    }
+    if (showAllSynced) {
+      return { text: 'All synced', tone: 'synced' };
+    }
+    return null;
+  }, [isOnline, hasPending, pendingBallsCount, showSyncingStatus, showAllSynced]);
 
   const potmCandidates = useMemo(() => {
     if (!match || balls.length === 0) return [];
@@ -335,11 +390,46 @@ export default function Scoring() {
       setShowCompleteConfirm(false);
       return;
     }
+    if (hasPendingRef.current) {
+      setActionError(PENDING_FINALIZE_MESSAGE);
+      setShowCompleteConfirm(false);
+      return;
+    }
     isCompletingRef.current = true;
     beginScoringSave();
     setActionError(null);
     setLoading(true);
     try {
+      const syncedInTime = await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const timer = window.setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve(false);
+          }
+        }, 10000);
+        waitForPendingWrites(db)
+          .then(() => {
+            if (!settled) {
+              settled = true;
+              window.clearTimeout(timer);
+              resolve(true);
+            }
+          })
+          .catch(() => {
+            if (!settled) {
+              settled = true;
+              window.clearTimeout(timer);
+              resolve(false);
+            }
+          });
+      });
+
+      if (!syncedInTime) {
+        setActionError(PENDING_FINALIZE_MESSAGE);
+        return;
+      }
+
       const matchRef = doc(db, 'matches', id);
       const selectedPotmName = selectedPotmId
         ? potmCandidates.find(c => c.id === selectedPotmId)?.name || null
@@ -665,7 +755,11 @@ export default function Scoring() {
   useEffect(() => {
     if (!id) return;
     
-    const unsubscribeMatch = onSnapshot(doc(db, 'matches', id), (docSnap) => {
+    const unsubscribeMatch = onSnapshot(doc(db, 'matches', id), { includeMetadataChanges: true }, (docSnap) => {
+      const matchPending = docSnap.metadata.hasPendingWrites;
+      matchHasPendingWritesRef.current = matchPending;
+      hasPendingRef.current = matchPending || pendingBallsCountRef.current > 0;
+      setMatchHasPendingWrites(matchPending);
       if (docSnap.exists()) {
         const nextMatch = { id: docSnap.id, ...docSnap.data() };
         latestMatchRef.current = nextMatch;
@@ -682,8 +776,15 @@ export default function Scoring() {
       orderBy('timestamp', 'desc')
     );
 
-    const unsubscribeBalls = onSnapshot(ballsQuery, (snap) => {
+    const unsubscribeBalls = onSnapshot(ballsQuery, { includeMetadataChanges: true }, (snap) => {
       const nextBalls = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      const pendingCount = snap.docs.reduce(
+        (count, d) => count + (d.metadata.hasPendingWrites ? 1 : 0),
+        0,
+      );
+      pendingBallsCountRef.current = pendingCount;
+      hasPendingRef.current = pendingCount > 0 || matchHasPendingWritesRef.current;
+      setPendingBallsCount(pendingCount);
       latestBallsRef.current = nextBalls;
       setBalls(nextBalls);
     }, (err) => {
@@ -1009,10 +1110,48 @@ export default function Scoring() {
         }
       }
 
+      const getLocalFallback = () => {
+        const striker = match.strikerName || "Unknown";
+        const bowler = match.bowlerName || "Unknown";
+        if (isWicket) {
+          const wickets = [
+            `OUT! Brilliant delivery by ${bowler}! ${striker} is dismissed! What a crucial breakthrough!`,
+            `Gone! ${bowler} strikes again, sending ${striker} back to the pavilion! Magnificent bowling!`,
+            `WICKET! ${striker} mistimes the shot completely and the fielders make no mistake!`,
+            `OUT! Superb line and length from ${bowler} pays off. ${striker} has to walk back.`
+          ];
+          return wickets[Math.floor(Math.random() * wickets.length)];
+        }
+        if (extraType === "wide") {
+          return `Wide ball! ${bowler} sprays it down the leg side, giving away an extra run.`;
+        }
+        if (extraType === "nb") {
+          return `No ball! ${bowler} oversteps the line. Free hit opportunity coming up for ${striker}!`;
+        }
+        if (extraType === "b" || extraType === "bye") {
+          return `Bye taken! The delivery beats both ${striker} and the wicketkeeper for a quick run.`;
+        }
+        if (extraType === "lb" || extraType === "legbye") {
+          return `Leg bye! The ball deflects off the pads as they scramble through for a run.`;
+        }
+        if (runs === 0) {
+          return `Solid defense by ${striker} against a well-directed delivery from ${bowler}. No run.`;
+        }
+        if (runs === 4) {
+          return `FOUR! Gorgeous stroke by ${striker}! Pierces the infield beautifully to find the fence!`;
+        }
+        if (runs === 6) {
+          return `SIX! Up, up, and away! ${striker} times it to perfection and clears the boundary rope!`;
+        }
+        return `${pluralize(runs, 'run')} worked nicely into the gaps${region ? ` at ${region}` : ""} by ${striker}.`;
+      };
+
+      const isOfflineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+
       // Atomic transaction checking latest match status so finalized matches cannot be modified
       const matchRef = doc(db, 'matches', match.id);
       const ballRef = doc(collection(db, 'matches', match.id, 'balls'));
-      const ballData = {
+      const ballData: Record<string, any> = {
         runs: batterRuns,
         extra: extraRuns,
         extraType: extraType || null,
@@ -1049,6 +1188,10 @@ export default function Scoring() {
         region
       };
 
+      if (isOfflineNow) {
+        ballData.commentary = getLocalFallback();
+      }
+
       const batch = writeBatch(db);
       batch.update(matchRef, updateData);
       batch.set(ballRef, ballData);
@@ -1061,44 +1204,8 @@ export default function Scoring() {
         }
       );
 
-      // Fire commentary in background
-      {
-        const getLocalFallback = () => {
-          const striker = match.strikerName || "Unknown";
-          const bowler = match.bowlerName || "Unknown";
-          if (isWicket) {
-            const wickets = [
-              `OUT! Brilliant delivery by ${bowler}! ${striker} is dismissed! What a crucial breakthrough!`,
-              `Gone! ${bowler} strikes again, sending ${striker} back to the pavilion! Magnificent bowling!`,
-              `WICKET! ${striker} mistimes the shot completely and the fielders make no mistake!`,
-              `OUT! Superb line and length from ${bowler} pays off. ${striker} has to walk back.`
-            ];
-            return wickets[Math.floor(Math.random() * wickets.length)];
-          }
-          if (extraType === "wide") {
-            return `Wide ball! ${bowler} sprays it down the leg side, giving away an extra run.`;
-          }
-          if (extraType === "nb") {
-            return `No ball! ${bowler} oversteps the line. Free hit opportunity coming up for ${striker}!`;
-          }
-          if (extraType === "b" || extraType === "bye") {
-            return `Bye taken! The delivery beats both ${striker} and the wicketkeeper for a quick run.`;
-          }
-          if (extraType === "lb" || extraType === "legbye") {
-            return `Leg bye! The ball deflects off the pads as they scramble through for a run.`;
-          }
-          if (runs === 0) {
-            return `Solid defense by ${striker} against a well-directed delivery from ${bowler}. No run.`;
-          }
-          if (runs === 4) {
-            return `FOUR! Gorgeous stroke by ${striker}! Pierces the infield beautifully to find the fence!`;
-          }
-          if (runs === 6) {
-            return `SIX! Up, up, and away! ${striker} times it to perfection and clears the boundary rope!`;
-          }
-          return `${pluralize(runs, 'run')} worked nicely into the gaps${region ? ` at ${region}` : ""} by ${striker}.`;
-        };
-
+      // Fire commentary in background only when online
+      if (!isOfflineNow) {
         const updateCommentary = async (text: string) => {
           try {
             const ballDocRef = doc(db, 'matches', match.id, 'balls', ballRef.id);
@@ -1958,6 +2065,31 @@ export default function Scoring() {
             <div className="text-xs font-medium text-text-dim leading-tight">
               CRR: {crr} · Projected: {projected} (at {crr} RPO)
             </div>
+            {syncStatus && (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium leading-none border max-w-full truncate ${
+                  syncStatus.tone === 'offline'
+                    ? 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                    : syncStatus.tone === 'syncing'
+                      ? 'bg-sky-500/15 border-sky-500/35 text-sky-300'
+                      : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    syncStatus.tone === 'offline'
+                      ? 'bg-amber-400'
+                      : syncStatus.tone === 'syncing'
+                        ? 'bg-sky-400 animate-pulse'
+                        : 'bg-emerald-400'
+                  }`}
+                />
+                <span className="truncate">{syncStatus.text}</span>
+              </div>
+            )}
             {match.currentInnings === 2 && !isMatchCompleted && (
               <div className="pt-1 space-y-0.5">
                 {showNeedLine && (

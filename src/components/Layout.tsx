@@ -17,6 +17,7 @@ import { auth } from '@/src/lib/firebase';
 import { useAuth } from '@/src/lib/hooks';
 import { NotificationsProvider, useSharedNotifications, Notification } from '@/src/lib/notifications';
 import NotificationBell from './NotificationBell';
+import PWAUpdateBar from './PWAUpdateBar';
 
 function LayoutInner({ children }: { children: React.ReactNode }) {
   const { user, dbUser, isAdmin } = useAuth();
@@ -365,6 +366,7 @@ function LayoutInner({ children }: { children: React.ReactNode }) {
       </AnimatePresence>
 
       <main className="w-full min-h-[calc(100vh-64px)]">{children}</main>
+      <PWAUpdateBar />
     </div>
   );
 }

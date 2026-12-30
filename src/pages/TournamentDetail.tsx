@@ -9,6 +9,7 @@ import { computeStandings, oversToBalls } from "@/src/lib/standings";
 import {
   doc,
   getDoc,
+  getDocFromCache,
   collection,
   query,
   where,
@@ -24,6 +25,7 @@ import {
   runTransaction,
   writeBatch,
 } from "firebase/firestore";
+import { commitOfflineSafe, isOfflineOrUnavailableError } from "@/src/lib/offlineWrite";
 import React, { useState, useEffect, useRef, useMemo, Suspense } from "react";
 import { lazyWithRetry, importWithRetry } from "@/src/lib/lazyWithRetry";
 import { useParams, Link, useSearchParams } from "react-router-dom";
@@ -6839,6 +6841,10 @@ function MatchesSection({
   const [loadingStats, setLoadingStats] = useState(false);
   const [setupMatch, setSetupMatch] = useState<any | null>(null);
   const [startMatchError, setStartMatchError] = useState("");
+  const [offlineStartConfirm, setOfflineStartConfirm] = useState<{
+    match: any;
+    updateData: Record<string, any>;
+  } | null>(null);
   const [statusFilter, setStatusFilter] = useState<
     "all" | "scheduled" | "live" | "completed"
   >("all");
@@ -6879,12 +6885,110 @@ function MatchesSection({
     [orderedMatches, statusFilter],
   );
 
+  const buildStartMatchUpdateData = (match: any, setupData: any) => ({
+    status: "live",
+    currentInnings: 1,
+    isFreeHit: false,
+    battingFirst: setupData.battingFirst,
+    // If teamA bats first, currentBatting is teamA
+    currentBattingTeamId:
+      setupData.battingFirst === "teamA" ? match.teamAId : match.teamBId,
+    strikerId: setupData.strikerId || null,
+    strikerName: setupData.strikerName || null,
+    strikerRole: setupData.strikerRole || null,
+    strikerPhotoUrl: setupData.strikerPhotoUrl || null,
+    nonStrikerId: setupData.nonStrikerId || null,
+    nonStrikerName: setupData.nonStrikerName || null,
+    nonStrikerRole: setupData.nonStrikerRole || null,
+    nonStrikerPhotoUrl: setupData.nonStrikerPhotoUrl || null,
+    bowlerId: setupData.bowlerId || null,
+    bowlerName: setupData.bowlerName || null,
+    bowlerRole: setupData.bowlerRole || null,
+    bowlerPhotoUrl: setupData.bowlerPhotoUrl || null,
+    strikerRuns: 0,
+    strikerBalls: 0,
+    nonStrikerRuns: 0,
+    nonStrikerBalls: 0,
+  });
+
+  const handleConfirmOfflineStart = async () => {
+    if (!offlineStartConfirm) return;
+    const { match: targetMatch, updateData } = offlineStartConfirm;
+    const matchRef = doc(db, "matches", targetMatch.id);
+    setOfflineStartConfirm(null);
+    setSetupMatch(null);
+
+    if (typeof navigator !== "undefined" && navigator.onLine) {
+      setStartMatchError("You are back online. Tap Start match again.");
+      return;
+    }
+
+    try {
+      const cachedSnap = await getDocFromCache(matchRef);
+      if (!cachedSnap.exists() || cachedSnap.data().status !== "scheduled") {
+        setStartMatchError("This match has already started or finished.");
+        return;
+      }
+    } catch {
+      setStartMatchError("This match has already started or finished.");
+      return;
+    }
+
+    setStartMatchError("");
+
+    await commitOfflineSafe(updateDoc(matchRef, updateData), (err) => {
+      handleFirestoreError(err, OperationType.WRITE, `matches/${targetMatch.id}`);
+    });
+
+    navigate(`/scoring/${targetMatch.id}`);
+  };
+
   const handleStartMatch = async (setupData: any) => {
     if (!setupMatch) return;
     setStartMatchError("");
-    try {
-      const matchRef = doc(db, "matches", setupMatch.id);
+    const matchRef = doc(db, "matches", setupMatch.id);
+    const updateData = buildStartMatchUpdateData(setupMatch, setupData);
 
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      try {
+        const cachedSnap = await getDocFromCache(matchRef);
+        if (!cachedSnap.exists()) {
+          setSetupMatch(null);
+          setStartMatchError(
+            "Match data is not saved on this phone yet. Connect to the internet to start it.",
+          );
+          return;
+        }
+        if (cachedSnap.data().status !== "scheduled") {
+          setSetupMatch(null);
+          setStartMatchError("This match has already started or finished.");
+          return;
+        }
+      } catch {
+        setSetupMatch(null);
+        setStartMatchError(
+          "Match data is not saved on this phone yet. Connect to the internet to start it.",
+        );
+        return;
+      }
+
+      const teamA = teams.find((t: any) => t.id === setupMatch.teamAId);
+      const teamB = teams.find((t: any) => t.id === setupMatch.teamBId);
+      const teamAHasPlayers = (teamA?.fullPlayers?.length ?? 0) > 0;
+      const teamBHasPlayers = (teamB?.fullPlayers?.length ?? 0) > 0;
+      if (!teamAHasPlayers || !teamBHasPlayers) {
+        setSetupMatch(null);
+        setStartMatchError(
+          "Both teams' players must be loaded on this phone before starting offline.",
+        );
+        return;
+      }
+
+      setOfflineStartConfirm({ match: setupMatch, updateData });
+      return;
+    }
+
+    try {
       const started = await runTransaction(db, async (transaction) => {
         const matchSnap = await transaction.get(matchRef);
         if (!matchSnap.exists() || matchSnap.data().status !== "scheduled") {
@@ -6892,34 +6996,6 @@ function MatchesSection({
         }
 
         // Update match with initialization data
-        const updateData = {
-          status: "live",
-          currentInnings: 1,
-          isFreeHit: false,
-          battingFirst: setupData.battingFirst,
-          // If teamA bats first, currentBatting is teamA
-          currentBattingTeamId:
-            setupData.battingFirst === "teamA"
-              ? setupMatch.teamAId
-              : setupMatch.teamBId,
-          strikerId: setupData.strikerId || null,
-          strikerName: setupData.strikerName || null,
-          strikerRole: setupData.strikerRole || null,
-          strikerPhotoUrl: setupData.strikerPhotoUrl || null,
-          nonStrikerId: setupData.nonStrikerId || null,
-          nonStrikerName: setupData.nonStrikerName || null,
-          nonStrikerRole: setupData.nonStrikerRole || null,
-          nonStrikerPhotoUrl: setupData.nonStrikerPhotoUrl || null,
-          bowlerId: setupData.bowlerId || null,
-          bowlerName: setupData.bowlerName || null,
-          bowlerRole: setupData.bowlerRole || null,
-          bowlerPhotoUrl: setupData.bowlerPhotoUrl || null,
-          strikerRuns: 0,
-          strikerBalls: 0,
-          nonStrikerRuns: 0,
-          nonStrikerBalls: 0,
-        };
-
         transaction.update(matchRef, updateData);
         return true;
       });
@@ -6936,6 +7012,11 @@ function MatchesSection({
       setSetupMatch(null);
       navigate(`/scoring/${setupMatch.id}`);
     } catch (err) {
+      if (isOfflineOrUnavailableError(err)) {
+        setSetupMatch(null);
+        setStartMatchError("No internet connection. Try again.");
+        return;
+      }
       handleFirestoreError(
         err,
         OperationType.WRITE,
@@ -7667,6 +7748,61 @@ function MatchesSection({
             onClose={() => setSetupMatch(null)}
             onStart={handleStartMatch}
           />
+        )}
+      </AnimatePresence>
+
+      {/* Offline Start Confirmation Modal */}
+      <AnimatePresence>
+        {offlineStartConfirm && (
+          <div
+            className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm"
+            onClick={() => setOfflineStartConfirm(null)}
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="offline-start-title"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.96 }}
+              transition={{ duration: 0.15 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm bg-bg-secondary border border-border-strong rounded-xl p-5 shadow-2xl"
+            >
+              <div className="flex items-start gap-3 mb-4">
+                <div className="w-9 h-9 shrink-0 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-300">
+                  <AlertTriangle size={18} aria-hidden="true" />
+                </div>
+                <div>
+                  <h3
+                    id="offline-start-title"
+                    className="text-base font-semibold text-text-primary mb-1"
+                  >
+                    Start match offline?
+                  </h3>
+                  <p className="text-sm text-text-secondary leading-relaxed">
+                    You are offline. Score this match on this phone only. If another phone also starts it, scores can clash.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setOfflineStartConfirm(null)}
+                  className="min-h-[44px] px-4 rounded-lg text-sm font-medium text-text-secondary hover:text-text-primary hover:bg-bg-surface border border-border-main transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmOfflineStart}
+                  className="min-h-[44px] px-4 rounded-lg text-sm font-semibold text-black bg-brand hover:bg-brand-hover transition-colors"
+                >
+                  Start offline
+                </button>
+              </div>
+            </motion.div>
+          </div>
         )}
       </AnimatePresence>
 
